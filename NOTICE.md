@@ -2,7 +2,7 @@
 
 ## 中文
 
-本项目是 [lmy414/magpie-agent-trae](https://github.com/lmy414/magpie-agent-trae) 的 fork，基于上游 v0.4.1（commit `52c9f5b37444e8e6cfa7c6dba44e1f05b82f3f0d`）。上游项目使用 MIT License。
+本项目基于 [lmy414/magpie-agent-trae](https://github.com/lmy414/magpie-agent-trae) v0.4.1（commit `52c9f5b37444e8e6cfa7c6dba44e1f05b82f3f0d`）修改。上游项目使用 MIT License。
 
 0.5.0 主要增加了：
 
@@ -26,7 +26,7 @@
 
 ## English
 
-This project is a fork of [lmy414/magpie-agent-trae](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b37444e8e6cfa7c6dba44e1f05b82f3f0d`). The upstream project is MIT licensed.
+This project is a modified version of [lmy414/magpie-agent-trae](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b37444e8e6cfa7c6dba44e1f05b82f3f0d`). The upstream project is MIT licensed.
 
 Version 0.5.0 adds streaming token accounting for Trae Chat Completions requests, usage diagnostics on the bridge `/health` endpoint, the `magpie-trae usage` command, and the related unit tests, real-Magpie acceptance coverage, documentation and CI.
 

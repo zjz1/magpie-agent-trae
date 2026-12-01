@@ -2,7 +2,7 @@
 
 ## Reporting
 
-Do not open a public issue for a vulnerability that exposes credentials, allows remote invocation of the local bridge, or escapes the plugin’s file-writing boundaries. Report it privately to the maintainer of the repository where you obtained this fork.
+Do not open a public issue for a vulnerability that exposes credentials, allows remote invocation of the local bridge, or escapes the plugin’s file-writing boundaries. Report it privately to the maintainer of the repository where you obtained this project.
 
 ## Local bridge
 

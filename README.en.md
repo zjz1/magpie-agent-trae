@@ -4,7 +4,7 @@
 
 Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.5.0.
 
-This project is a fork of [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b`). The streaming usage accounting, diagnostics and documentation in 0.5.0 are maintained in this repository. See [`NOTICE.md`](NOTICE.md) for the original authors, contributors and third-party notices.
+This project is a modified version of [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b`). The streaming usage accounting, diagnostics and documentation in 0.5.0 are maintained in this repository. See [`NOTICE.md`](NOTICE.md) for the original authors, contributors and third-party notices.
 
 ## Compatibility
 

@@ -4,7 +4,7 @@
 
 在 Trae CN 的模型菜单中使用 Magpie 配置的模型和路由组。自动同步的条目带有“· Magpie”后缀。本文适用于插件 0.5.0。
 
-本项目是 [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae) 的 fork，基于上游 v0.4.1（commit `52c9f5b`）。0.5.0 的用量统计、诊断命令和文档改动由本仓库维护；原项目作者、贡献者和第三方说明见 [`NOTICE.md`](NOTICE.md)。
+本项目基于 [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae) v0.4.1（commit `52c9f5b`）修改。0.5.0 的用量统计、诊断命令和文档改动由本仓库维护；原项目作者、贡献者和第三方说明见 [`NOTICE.md`](NOTICE.md)。
 
 ## 兼容性
 

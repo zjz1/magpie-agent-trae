@@ -2,7 +2,7 @@
 
 ## 0.5.0
 
-This release is a fork of [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae) v0.4.1 (commit `52c9f5b`); see `NOTICE.md`.
+This release is based on [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae) v0.4.1 (commit `52c9f5b`); see `NOTICE.md`.
 
 - Fix streaming Trae requests showing zero tokens in Magpie Usage. The bridge now adds `stream_options.include_usage: true` and keeps the response stream unchanged.
 - Add read-only usage counters to `/health` and `lastRequest.usage`.
