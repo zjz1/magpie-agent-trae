@@ -11,7 +11,7 @@ export default async function TraeLocalBridge(_input, options = {}) {
     const port = options.port ?? 3498;
     const client = options.skipNativeSync ? null : installation();
     const nativeSync = client?.mode === 'native';
-    const host = startHost({ port, nativeSync });
+    const host = startHost({ port, nativeSync, includeUsage: options.includeUsage !== false });
     const sync = nativeSync ? startModelSync({ port, app: client.app }) : null;
     globalThis[instance] = { host, sync };
     await host.ready;

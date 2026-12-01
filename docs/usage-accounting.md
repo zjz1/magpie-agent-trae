@@ -1,0 +1,138 @@
+# Trae 用量统计：根因、修复与验证
+
+本文记录 `magpie-agent-trae` 0.5.0 的用量统计修复。它解释为什么 0.4.1 在 Magpie 的 Usage 页里能看到 Trae 请求、却看不到 token 和费用，以及 0.5.0 为什么选择在桥接层补字段，而不是另建上报通道。
+
+## 现象
+
+在 Magpie 0.1.5282 上检查 `/v1/magpie/usage/requests?agent=trae-local&period=all`：
+
+```text
+total=420
+all rows: in=0, out=0, cache_read=0, cost=0
+endpoint: /v1/chat/completions
+model: deepseek-v4.1-flash:1017
+provider: ollama-cloud
+```
+
+同一模型由 Codex 通过 `/v1/responses` 发起的请求有正常 token，说明不是模型或 Magpie 价格表的问题，而是原生 Chat Completions 路径没有拿到 usage。
+
+## 根因
+
+Trae 通过本地桥接调用 Magpie 的 `/v1/chat/completions`。这是原生 Chat 请求，Magpie 会把请求体按原样转给上游的 OpenAI 兼容 Chat 接口。
+
+OpenAI 兼容的流式 Chat 接口默认不返回 usage。只有请求带：
+
+```json
+{
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  }
+}
+```
+
+上游才会在流末尾发送一个 `choices: []` 的 usage chunk。Trae 默认不发 `stream_options`，所以 Ollama Cloud 不返回 usage，Magpie 的 `usageSniffer` 只能记下 0。
+
+Codex 走 `/v1/responses` 时，Magpie 会在内部翻译成 Chat 请求并自动补 `stream_options.include_usage`，因此 Codex 的用量正常。这不是 Ollama Cloud 的独有问题，而是原生 Chat 转发路径的共同边界。
+
+## 为什么不再用外部上报
+
+Magpie 的 `POST /v1/magpie/usage/requests` 确实是给“客户端自己调用厂商、没有经过 Magpie”的请求补账用的。Trae 的请求已经经过 Magpie 网关：
+
+```text
+Trae -> 本地桥接 -> Magpie /v1/chat/completions -> Ollama Cloud
+```
+
+如果桥接再把这些调用 POST 回去，会产生两条记录：一条网关记录、一条 reported 记录。即使 rid 不同，调用次数和费用也会翻倍。因此 0.5.0 不使用该接口，而是修好网关已经能看到的那条请求。
+
+## 修复
+
+桥接在转发前只做一件事：
+
+```js
+if (body.stream) {
+  body.stream_options = { ...body.stream_options, include_usage: true };
+}
+```
+
+具体行为：
+
+- 只对 `stream: true` 的 Chat 请求生效。
+- 保留调用方已有的其他 `stream_options` 字段。
+- 不修改响应字节，仍按原始 SSE 转发。
+- 默认开启，可通过插件选项 `"includeUsage": false` 关闭。
+- Magpie 的 usage sniffer 正常记账，不经过外部上报接口，不会重复计数。
+
+桥接还会以只读方式解析响应中的 usage，写入 `/health` 的 `usage` 和 `lastRequest.usage`，用于确认“上游到底有没有返回 token”。这不参与 Magpie 记账，也不保存提示词或回复正文。
+
+## 验证
+
+### 单元测试
+
+`npm test` 覆盖：
+
+- 流式请求补 `include_usage`，并保留其他 `stream_options`。
+- 非流式请求不补。
+- 关闭选项后不补。
+- SSE 字节完全不变。
+- `/health` 统计 prompt、completion、cache read 等 token。
+- CLI 用量汇总和本地网关校验。
+
+### 真实 Magpie 验收
+
+`npm run acceptance` 使用临时用户目录、临时端口和本地夹具启动真实 Magpie。夹具只有在收到 `stream_options.include_usage` 时才返回 usage。验收检查：
+
+```text
+Real Magpie records token usage for a streamed Trae request
+```
+
+这说明补字段确实穿过了 Magpie 的原生 Chat 转发路径，并写入真实 usage ledger。
+
+### 真实 Ollama Cloud
+
+在 Magpie 0.1.5282 和 `ollama-cloud/deepseek-v4.1-flash:1017` 上发起一次最小流式请求，返回：
+
+```json
+{
+  "prompt_tokens": 37,
+  "completion_tokens": 1,
+  "total_tokens": 38
+}
+```
+
+Magpie 随后记录：
+
+```text
+agent=trae-local
+in=37
+out=1
+cost=0.00000615
+```
+
+同一轮还通过临时桥接复测，`/health` 显示 `promptTokens=37`、`completionTokens=1`，Magpie 的最新 `trae-local` 行同样为 `37/1`。
+
+## 升级与回滚
+
+升级到 0.5.0 后：
+
+1. 重新安装插件或覆盖本地插件目录。
+2. 重启 Magpie，让新的桥接进程加载。
+3. 在 Trae 中发起一个新的流式对话。
+4. 运行 `magpie-trae usage 7d`，确认零 token 条数不再增长。
+
+历史行不会被重写。0.4.1 时期的 420 条零 token 记录没有原始 token 数据，不能用估算值回填；估算会让费用和上下文统计失真。需要历史数据时，应以当时的厂商账单为准。
+
+如果某个供应商拒绝 `stream_options`，可设置：
+
+```sh
+magpie plugin options "github:zjz1/magpie-agent-trae" '{"port":3498,"includeUsage":false}'
+```
+
+关闭后该供应商可能继续显示 0 token。这是兼容性回退，不是推荐配置。
+
+## 已知限制
+
+- Trae 可能把一个用户回合拆成多次上游请求；Usage 记录的是上游请求级用量，不是用户对话级。
+- 下游提前断开时，最后一个 usage chunk 可能没有到达；该次请求的 token 可能为 0 或不完整。
+- 不同供应商对 `stream_options` 的支持不同。OpenAI 兼容接口通常支持，非兼容接口可能忽略或拒绝。
+- 历史零 token 行不会被修改，也不会自动补账。

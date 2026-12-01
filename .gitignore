@@ -1,4 +1,5 @@
 node_modules/
+.npm-cache/
 *.tgz
 SHA256SUMS.txt
 artifacts/

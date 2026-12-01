@@ -2,7 +2,9 @@
 
 [English](README.en.md)
 
-在 Trae CN 的模型菜单中使用 Magpie 配置的模型和路由组。自动同步的条目带有“· Magpie”后缀。本文适用于插件 0.4.1。
+在 Trae CN 的模型菜单中使用 Magpie 配置的模型和路由组。自动同步的条目带有“· Magpie”后缀。本文适用于插件 0.5.0。
+
+本项目是 [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae) 的 fork，基于上游 v0.4.1（commit `52c9f5b`）。0.5.0 的用量统计、诊断命令和文档改动由本仓库维护；原项目作者、贡献者和第三方说明见 [`NOTICE.md`](NOTICE.md)。
 
 ## 兼容性
 
@@ -27,10 +29,10 @@ macOS 标准安装为 `/Applications/Trae CN.app` 或 `~/Applications/Trae CN.ap
 先安装并登录 Trae CN，再在 Magpie 配置可用的模型。然后运行以下命令安装插件。
 
 ```sh
-magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.1"
+magpie plugin add "github:zjz1/magpie-agent-trae#v0.5.0"
 ```
 
-也可以下载发布页面的 `magpie-agent-trae-0.4.1.tgz`，校验 SHA-256 后解压，在 `package` 目录运行 `magpie plugin add .`。[发布页](https://github.com/lmy414/magpie-agent-trae/releases)
+也可以下载发布页面的 `magpie-agent-trae-0.5.0.tgz`，校验 SHA-256 后解压，在 `package` 目录运行 `magpie plugin add .`。[发布页](https://github.com/zjz1/magpie-agent-trae/releases)
 
 在 Magpie 的 Agent 页面打开 Trae 接入开关。如果列表中看不到 Trae，展开底部的“显示其余”。插件在 Windows 和 macOS 上都使用 `dir: '~/.trae-cn'` 发现 Trae。`~/.trae-cn` 是 Trae 的跨平台产品数据目录。
 
@@ -85,7 +87,7 @@ Trae 要求按原生格式编码本地令牌和空 SK（Secret Key，秘密密�
 
 TraeWork 仍由 Trae 云端编排会话。模型请求通过 Trae 原生反向隧道到达本地桥接，再由 Magpie 按供应商和路由配置调用上游。
 
-桥接默认监听 `127.0.0.1:3498`，只接受本机请求。它拒绝带浏览器 `Origin` 的请求，并检查本地 `Host`、本地令牌和所选模型 ID。转发时使用 Magpie 网关密钥，保留消息体和响应流。下游连接提前关闭时，桥接会关闭对应的上游请求。[`bridge.mjs`](bridge.mjs)
+桥接默认监听 `127.0.0.1:3498`，只接受本机请求。它拒绝带浏览器 `Origin` 的请求，并检查本地 `Host`、本地令牌和所选模型 ID。转发时使用 Magpie 网关密钥，保留消息体和响应流。流式请求会补上 `stream_options.include_usage: true`，让上游返回 token 用量；响应字节本身不改写。下游连接提前关闭时，桥接会关闭对应的上游请求。[`bridge.mjs`](bridge.mjs)
 
 ### 同步与撤回
 
@@ -112,11 +114,29 @@ TraeWork 仍由 Trae 云端编排会话。模型请求通过 Trae 原生反向�
 
 Magpie 将桥接请求记到 `trae-local`。桥接将有效的会话 ID 写入 `X-Magpie-Session`，让同一会话的用量可跨模型归集。没有 ID 的请求单独计量。桥接不导入 Trae 本地历史。是否记录会话正文由 Magpie 的设置决定。
 
-请求完成后，可用 `node cli.mjs status` 查看最近一次请求的 `lastRequest.sessionHeader`。字段显示识别到的请求头名称。`null` 表示这次请求没有可用的会话头。
+### Token 用量
+
+Trae 使用原生 `/v1/chat/completions`。OpenAI 兼容的流式接口只有在请求带 `stream_options.include_usage: true` 时才返回 token usage；Trae 默认不带。因此 0.4.1 的请求虽然会出现在 Magpie 的 Requests 中，`in`、`out` 和费用常为 0。
+
+0.5.0 的桥接会在转发前补上该字段，由 Magpie 自己的 usage sniffer 计入 `trae-local`。这里不需要 `POST /v1/magpie/usage/requests`：该接口是给没有经过 Magpie 的外部调用补账用的，本插件的请求已经经过 Magpie，再上报会重复计数。
+
+升级后重启 Magpie，让新桥接加载。历史零 token 行不会被重写；只有升级后的新请求会带 token。用以下命令检查最近 7 天：
+
+```sh
+magpie-trae usage 7d
+magpie-trae usage 30d --json
+magpie-trae usage 7d --check
+```
+
+`--check` 在出现零 token 行或没有记录时返回退出码 2，便于脚本监控。桥接同时把最近一次请求的 token 统计放在 `/health` 的 `usage` 和 `lastRequest.usage` 中。
+
+如果某个供应商拒绝 `stream_options`，可在插件选项中设 `"includeUsage": false`。这样桥接不再补字段，但该供应商的 token 可能继续显示为 0。详细根因和验证记录见 [`docs/usage-accounting.md`](docs/usage-accounting.md)。
+
+请求完成后，可用 `node cli.mjs status` 查看最近一次请求的 `lastRequest.sessionHeader` 和 `lastRequest.usage`。`sessionHeader` 显示识别到的请求头名称，`null` 表示这次请求没有可用的会话头。
 
 ## 诊断
 
-运行 `magpie-trae status` 查看桥接与同步状态，运行 `magpie-trae models` 查看桥接提供的模型。在源码目录可改用 `node cli.mjs status` 和 `node cli.mjs models`。
+运行 `magpie-trae status` 查看桥接与同步状态，运行 `magpie-trae models` 查看桥接提供的模型，运行 `magpie-trae usage 30d` 查看 Magpie 用量页中的 Trae 记录。在源码目录可改用 `node cli.mjs status`、`node cli.mjs models` 和 `node cli.mjs usage 30d`。
 
 | 文件 | 位置 |
 | --- | --- |
@@ -130,14 +150,14 @@ Magpie 将桥接请求记到 `trae-local`。桥接将有效的会话 ID 写入 `
 
 ## 开发与验证
 
-0.4.1 在 Windows 上通过了 66 项单元测试。运行测试需要 Node.js 20 或更高版本，无需安装 npm 依赖。用 `npm test` 运行测试，用 `npm pack` 检查安装包。
+0.5.0 在 Windows 上通过了 70 项单元测试。运行测试需要 Node.js 20 或更高版本，无需安装 npm 依赖。用 `npm test` 运行测试，用 `npm pack` 检查安装包。
 
-`npm run acceptance` 需要本机的 Magpie 与其 Bun 宿主。脚本使用临时用户目录和本地测试服务，检查 Agent 注册、目录变化、转发和资源库恢复。测试不调用真实模型账户。
+`npm run acceptance` 需要本机的 Magpie 与其 Bun 宿主。脚本使用临时用户目录和本地测试服务，检查 Agent 注册、目录变化、转发、会话归集、流式 token 用量和资源库恢复。测试夹具只在收到 `include_usage` 时返回 usage，因此能验证桥接补字段是否真的让 Magpie 记账；测试不调用真实模型账户。
 
 长会话的 `3003 / SSE finish` 错误仍在排查。排查中观察到提交工具结果后续接失败，以及 Trae 云端返回 HTTP 500。根因仍未确认。
 
 ## 许可与来源
 
-项目使用 MIT 许可证。安装包不附带 Trae 客户端文件。登录信息解码代码来自社区实现，图标的归属另有说明。[LICENSE](LICENSE)、[THIRD_PARTY.md](THIRD_PARTY.md)、[ASSET_NOTICE.md](ASSET_NOTICE.md)
+项目使用 MIT 许可证。安装包不附带 Trae 客户端文件。登录信息解码代码来自社区实现，图标的归属另有说明。[LICENSE](LICENSE)、[NOTICE.md](NOTICE.md)、[THIRD_PARTY.md](THIRD_PARTY.md)、[ASSET_NOTICE.md](ASSET_NOTICE.md)
 
 项目使用 Magpie 的 Agent 接口，实现参考了社区插件。[Magpie Agent 文档](https://usemagpie.ai/docs/plugins#agents)、[Magpie 社区插件](https://github.com/magpie-community/plugins)

@@ -1,0 +1,44 @@
+# 上游项目说明 / Upstream Notice
+
+## 中文
+
+本项目是 [lmy414/magpie-agent-trae](https://github.com/lmy414/magpie-agent-trae) 的 fork，基于上游 v0.4.1（commit `52c9f5b37444e8e6cfa7c6dba44e1f05b82f3f0d`）。上游项目使用 MIT License。
+
+0.5.0 主要增加了：
+
+- Trae 流式 Chat Completions 请求的 token 用量统计；
+- 桥接 `/health` 中的 usage 诊断信息；
+- `magpie-trae usage` 用量查询命令；
+- 对应的单元测试、真实 Magpie 验收测试、文档和 CI。
+
+模型目录同步、Trae 凭据读取、Trae 账号模型写入和恢复逻辑沿用上游实现。
+
+感谢 lmy414 和 magpie-agent-trae 原项目的所有贡献者，提供了 Trae CN 接入 Magpie 的模型同步、凭据处理和本地桥接基础。感谢 Magpie 提供 Agent 插件接口、网关、Usage 记录和 provider 路由能力。感谢 magpie-community/plugins 提供 Trae 登录信息解码的参考实现。
+
+第三方代码与素材：
+
+- `vendor/trae-client-codec.mjs` 复用自 `magpie-community/plugins` 的 `packages/trae/index.mjs`，来源版本为 `bc9f611e346a29d92e4ef96f225b8f73c2abbfca`，许可证见 `vendor/LICENSE-magpie-community`。
+- `assets/trae.svg` 使用 Magpie 官方仓库中的 Trae 图标路径 `internal/gui/assets/icons/trae.svg`。Trae 图标及名称归其权利人所有。
+
+更多说明见 `THIRD_PARTY.md` 和 `ASSET_NOTICE.md`。
+
+本项目继续使用 MIT License，并保留上游版权声明。再分发时请保留 `LICENSE`、`NOTICE.md`、`THIRD_PARTY.md` 和 `ASSET_NOTICE.md`。
+
+## English
+
+This project is a fork of [lmy414/magpie-agent-trae](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b37444e8e6cfa7c6dba44e1f05b82f3f0d`). The upstream project is MIT licensed.
+
+Version 0.5.0 adds streaming token accounting for Trae Chat Completions requests, usage diagnostics on the bridge `/health` endpoint, the `magpie-trae usage` command, and the related unit tests, real-Magpie acceptance coverage, documentation and CI.
+
+The model catalog sync, Trae credential handling, account model writes and rollback logic remain based on the upstream implementation.
+
+Thanks to lmy414 and all upstream contributors for the Trae CN model sync, credential handling and local bridge foundation; to Magpie for its Agent interface, gateway, usage ledger and provider routing; and to magpie-community/plugins for the Trae login-state decoder reference.
+
+Third-party code and assets:
+
+- `vendor/trae-client-codec.mjs` is reused from `magpie-community/plugins` `packages/trae/index.mjs` at `bc9f611e346a29d92e4ef96f225b8f73c2abbfca`; see `vendor/LICENSE-magpie-community`.
+- `assets/trae.svg` uses the Trae icon path from Magpie’s official repository at `internal/gui/assets/icons/trae.svg`. The Trae icon and name belong to their respective owners.
+
+See `THIRD_PARTY.md` and `ASSET_NOTICE.md` for details.
+
+This project remains under the MIT License and retains the upstream copyright notice. Redistributions should keep `LICENSE`, `NOTICE.md`, `THIRD_PARTY.md` and `ASSET_NOTICE.md`.

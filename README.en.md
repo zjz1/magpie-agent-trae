@@ -2,7 +2,9 @@
 
 [中文](README.md)
 
-Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.4.1.
+Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.5.0.
+
+This project is a fork of [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b`). The streaming usage accounting, diagnostics and documentation in 0.5.0 are maintained in this repository. See [`NOTICE.md`](NOTICE.md) for the original authors, contributors and third-party notices.
 
 ## Compatibility
 
@@ -27,10 +29,10 @@ The standard macOS locations are `/Applications/Trae CN.app` and `~/Applications
 Install and sign in to Trae CN, then configure a working model in Magpie. Install the plugin with this command.
 
 ```sh
-magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.1"
+magpie plugin add "github:zjz1/magpie-agent-trae#v0.5.0"
 ```
 
-You can also download `magpie-agent-trae-0.4.1.tgz` from the release page, verify its SHA-256 checksum, and extract it. Run `magpie plugin add .` from the extracted `package` directory. [Releases](https://github.com/lmy414/magpie-agent-trae/releases)
+You can also download `magpie-agent-trae-0.5.0.tgz` from the release page, verify its SHA-256 checksum, and extract it. Run `magpie plugin add .` from the extracted `package` directory. [Releases](https://github.com/zjz1/magpie-agent-trae/releases)
 
 Enable Trae on Magpie’s Agents page. If Trae is hidden, expand the remaining agents at the bottom of the list. The plugin uses `dir: '~/.trae-cn'` for discovery on Windows and macOS. `~/.trae-cn` is Trae’s cross-platform product data directory.
 
@@ -85,7 +87,7 @@ Trae requires its native encoding for the local token and the empty secret key (
 
 Trae’s cloud still orchestrates TraeWork sessions. Model requests reach the local bridge through Trae’s reverse tunnel, then Magpie calls the upstream according to its provider and routing configuration.
 
-The bridge listens on `127.0.0.1:3498` by default and accepts only local requests. It rejects browser `Origin` headers and checks the local `Host`, local token, and selected model ID. It forwards with the Magpie gateway key and preserves the request body and response stream. If the downstream connection closes early, the bridge closes the corresponding upstream request. [`bridge.mjs`](bridge.mjs)
+The bridge listens on `127.0.0.1:3498` by default and accepts only local requests. It rejects browser `Origin` headers and checks the local `Host`, local token, and selected model ID. It forwards with the Magpie gateway key and preserves the request body and response stream. Streaming requests get `stream_options.include_usage: true`, so the upstream returns token usage; response bytes are left unchanged. If the downstream connection closes early, the bridge closes the corresponding upstream request. [`bridge.mjs`](bridge.mjs)
 
 ### Sync and rollback
 
@@ -112,11 +114,29 @@ Older Windows installs may have a loader appended to `out/main.js`. For a standa
 
 Magpie records bridge requests under `trae-local`. The bridge maps a valid session ID to `X-Magpie-Session` so usage can be grouped across models within the same session. Requests without an ID count individually. The bridge does not import Trae’s local history. Magpie settings control conversation text recording.
 
-After a request, run `node cli.mjs status` to see `lastRequest.sessionHeader`. The field shows the header name the bridge recognized. `null` means the request had no usable session header.
+### Token usage
+
+Trae uses native `/v1/chat/completions`. An OpenAI-compatible streaming endpoint returns token usage only when the request carries `stream_options.include_usage: true`; Trae does not send it by default. Version 0.4.1 therefore showed Trae requests on Magpie’s Requests page, but their `in`, `out`, and cost were often 0.
+
+Version 0.5.0 adds that field before forwarding. Magpie’s own usage sniffer then counts the call under `trae-local`. This does not use `POST /v1/magpie/usage/requests`: that endpoint is for calls that did not go through Magpie, and reporting these bridge calls again would double-count them.
+
+Restart Magpie after upgrading so the new bridge loads. Historical zero-token rows are not rewritten; only new requests carry tokens. Check the last 7 days with:
+
+```sh
+magpie-trae usage 7d
+magpie-trae usage 30d --json
+magpie-trae usage 7d --check
+```
+
+`--check` exits with code 2 when it finds zero-token rows or no records, which is useful in scripts. The bridge also exposes the latest request’s token counts in `/health` as `usage` and `lastRequest.usage`.
+
+If a provider rejects `stream_options`, set the plugin option `"includeUsage": false`. The bridge then stops adding it, but that provider may keep showing 0 tokens. See [`docs/usage-accounting.md`](docs/usage-accounting.md) for the root cause and verification record.
+
+After a request, run `node cli.mjs status` to see `lastRequest.sessionHeader` and `lastRequest.usage`. `sessionHeader` shows the header name the bridge recognized. `null` means the request had no usable session header.
 
 ## Diagnostics
 
-Run `magpie-trae status` for bridge and sync status, and `magpie-trae models` for models available through the bridge. From a source checkout, you can use `node cli.mjs status` and `node cli.mjs models`.
+Run `magpie-trae status` for bridge and sync status, `magpie-trae models` for models available through the bridge, and `magpie-trae usage 30d` for Trae rows on Magpie’s Usage page. From a source checkout, use `node cli.mjs status`, `node cli.mjs models`, and `node cli.mjs usage 30d`.
 
 | File | Location |
 | --- | --- |
@@ -130,14 +150,14 @@ Connection configuration and recovery journals may contain credentials. For issu
 
 ## Development and validation
 
-Version 0.4.1 passed 66 unit tests on Windows. Run `npm test` with Node.js 20 or later. No npm dependencies are required. Use `npm pack` to check the package contents.
+Version 0.5.0 passed 70 unit tests on Windows. Run `npm test` with Node.js 20 or later. No npm dependencies are required. Use `npm pack` to check the package contents.
 
-`npm run acceptance` requires a local Magpie installation and its Bun host. The script uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, and Library restoration. It does not call real model accounts.
+`npm run acceptance` requires a local Magpie installation and its Bun host. The script uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, session grouping, streaming token usage, and Library restoration. Its fixture returns usage only when it receives `include_usage`, so it verifies that the bridge’s field actually makes Magpie record tokens. It does not call real model accounts.
 
 The long-session `3003 / SSE finish` error remains open. Diagnostics observed failed continuation after a tool result was submitted and HTTP 500 responses from Trae’s cloud. The root cause is unconfirmed.
 
 ## License and sources
 
-The project uses the MIT license and ships without Trae client files. See the license, the attribution for the reused community login-state decoder, and the notice for the Trae icon. [LICENSE](LICENSE), [THIRD_PARTY.md](THIRD_PARTY.md), [ASSET_NOTICE.md](ASSET_NOTICE.md)
+The project uses the MIT license and ships without Trae client files. See the license, the upstream notice, the attribution for the reused community login-state decoder, and the notice for the Trae icon. [LICENSE](LICENSE), [NOTICE.md](NOTICE.md), [THIRD_PARTY.md](THIRD_PARTY.md), [ASSET_NOTICE.md](ASSET_NOTICE.md)
 
 The adapter uses Magpie’s Agent interface and references the community plugins. [Magpie Agent docs](https://usemagpie.ai/docs/plugins#agents), [Magpie community plugins](https://github.com/magpie-community/plugins)

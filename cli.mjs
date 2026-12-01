@@ -2,6 +2,7 @@
 import { createBridge, DEFAULT_PORT, LOCAL_TOKEN } from './bridge.mjs';
 import { restoreLegacyClientRefresh } from './legacy-client-refresh.mjs';
 import { installation } from './installation.mjs';
+import { fetchTraeUsage, formatUsageSummary } from './usage.mjs';
 
 const command = process.argv[2] || 'status';
 const port = Number(process.env.MAGPIE_TRAE_PORT || DEFAULT_PORT);
@@ -15,7 +16,7 @@ if (command === 'setup') {
   const result = restoreLegacyClientRefresh();
   console.log(JSON.stringify(result, null, 2));
 } else if (command === 'serve') {
-  const bridge = createBridge({ port, nativeSync: false });
+  const bridge = createBridge({ port, nativeSync: false, includeUsage: process.env.MAGPIE_TRAE_INCLUDE_USAGE !== '0' });
   await bridge.listen();
   console.log(`Trae bridge listening on 127.0.0.1:${port}`);
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => { await bridge.close(); });
@@ -26,4 +27,17 @@ if (command === 'setup') {
     if (!response.ok || status.name !== 'magpie-trae') throw new Error();
     console.log(JSON.stringify(command === 'models' ? status.models : status, null, 2));
   } catch { console.error('Trae bridge is not answering. Keep Magpie running and enable this plugin.'); process.exitCode = 1; }
-} else { console.error('Usage: magpie-trae status|models|setup|serve|restore-client'); process.exitCode = 1; }
+} else if (command === 'usage') {
+  const args = process.argv.slice(3);
+  const json = args.includes('--json');
+  const check = args.includes('--check');
+  const period = args.find(value => !value.startsWith('--')) || '30d';
+  try {
+    const summary = await fetchTraeUsage({ period });
+    console.log(json ? JSON.stringify(summary, null, 2) : formatUsageSummary(summary));
+    if (check && (summary.total === 0 || summary.zeroTokens > 0)) process.exitCode = 2;
+  } catch (e) {
+    console.error(e.message);
+    process.exitCode = 1;
+  }
+} else { console.error('Usage: magpie-trae status|models|usage [today|7d|30d|all] [--json] [--check]|setup|serve|restore-client'); process.exitCode = 1; }

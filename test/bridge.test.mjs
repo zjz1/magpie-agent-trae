@@ -93,17 +93,29 @@ test('uses explicit session IDs, isolates identical openings and reports only th
   }
 });
 
-test('relays fragmented SSE tool arguments and usage byte for byte', async t => {
+test('adds stream usage and reports token counts without changing the stream', async t => {
   const chunks = ['data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"calc","arguments":"{\\"n\\":"}}]}}]}\n\n',
     'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"2}"}}]}}]}\n\n',
-    'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":3}}\n\ndata: [DONE]\n\n'];
+    'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2}}}\n\ndata: [DONE]\n\n'];
   const f = await fixture(t, async (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     for (const chunk of chunks) { res.write(chunk); await delay(5); } res.end();
   });
-  const response = await f.send({ stream: true });
+  const response = await f.send({ stream: true, stream_options: { continuous_usage_stats: true } });
   assert.equal(response.headers.get('content-type'), 'text/event-stream');
   assert.equal(await response.text(), chunks.join(''));
+  assert.deepEqual(f.seen[0].body.stream_options, { continuous_usage_stats: true, include_usage: true });
+  const health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.usage.requests, 1); assert.equal(health.usage.withUsage, 1);
+  assert.equal(health.usage.zeroUsage, 0); assert.equal(health.usage.promptTokens, 4);
+  assert.equal(health.usage.completionTokens, 3); assert.equal(health.usage.cacheReadTokens, 2);
+  assert.equal(health.lastRequest.usageRequested, true); assert.equal(health.lastRequest.usage.promptTokens, 4);
+});
+
+test('does not inject stream usage when the plugin option disables it', async t => {
+  const f = await fixture(t, undefined, { includeUsage: false });
+  await (await f.send({ stream: true })).text();
+  assert.equal(f.seen[0].body.stream_options, undefined);
 });
 
 test('Trae switches models and routing groups without modifying Magpie configuration', async t => {
@@ -159,6 +171,7 @@ test('health and complete catalog expose model metadata without gateway credenti
   await (await f.send()).text();
   const health = await (await fetch(`${f.base}/health`)).json();
   assert.equal(health.connected, true); assert.equal(health.models.length, 3); assert.equal(health.requests, 1);
+  assert.equal(health.usage.requests, 1); assert.equal(health.usage.zeroUsage, 1);
   assert.ok(!JSON.stringify(health).includes('fixture-private'));
   const catalog = await (await fetch(`${f.base}/v1/models`, { headers: { authorization: `Bearer ${LOCAL_TOKEN}` } })).json();
   assert.equal(catalog.data[0].id, 'fixture/first'); assert.equal(catalog.data[0].context_length, 128000);

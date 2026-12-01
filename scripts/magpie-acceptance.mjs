@@ -45,13 +45,18 @@ const pass = label => { checks.push(label); console.log(`PASS: ${label}`); };
 const fixture = http.createServer(async (req, res) => {
   if (req.method === 'GET') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[]}'); return; }
   let raw = ''; for await (const chunk of req) raw += chunk;
-  const body = JSON.parse(raw); records.push({ model: body.model, stream: body.stream });
+  const body = JSON.parse(raw); records.push({ model: body.model, stream: body.stream, streamOptions: body.stream_options ?? null });
   assert.equal(req.headers.authorization, 'Bearer fixture-only');
   res.writeHead(200, { 'content-type': body.stream ? 'text/event-stream' : 'application/json' });
+  const withUsage = !body.stream || body.stream_options?.include_usage === true;
+  const usage = { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 };
   const reply = { id: 'fixture', object: 'chat.completion', model: body.model, choices: [{ index: 0,
-    message: { role: 'assistant', content: `accepted-${body.model}` }, finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } };
-  if (body.stream) res.end(`data: ${JSON.stringify({ ...reply, object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: `accepted-${body.model}` }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
-  else res.end(JSON.stringify(reply));
+    message: { role: 'assistant', content: `accepted-${body.model}` }, finish_reason: 'stop' }], ...(withUsage ? { usage } : {}) };
+  if (body.stream) {
+    const chunk = JSON.stringify({ ...reply, object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: `accepted-${body.model}` }, finish_reason: 'stop' }] });
+    const counted = withUsage ? `data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', model: body.model, choices: [], usage })}\n\n` : '';
+    res.end(`data: ${chunk}\n\n${counted}data: [DONE]\n\n`);
+  } else res.end(JSON.stringify(reply));
 });
 fixture.listen(0, '127.0.0.1'); await once(fixture, 'listening');
 let child;
@@ -135,7 +140,16 @@ try {
   }, 'distinct and repeated Trae sessions in real Magpie usage');
   pass('Real Magpie records two separate sessions and an unnamed call under trae-local');
   const unchanged = fs.readFileSync(control, 'utf8');
-  response = await send(true, 'fixture/second'); assert.equal(response.status, 200); assert.match(await response.text(), /accepted-second/);
+  response = await send(true, 'fixture/second', { 'x-magpie-session': 'stream-usage' });
+  assert.equal(response.status, 200); assert.match(await response.text(), /accepted-second/);
+  assert.equal(records.at(-1).streamOptions?.include_usage, true);
+  await until(() => {
+    if (!fs.existsSync(ledger)) return false;
+    const rows = fs.readFileSync(ledger, 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line));
+    const row = rows.find(item => item.session === 'stream-usage');
+    return !!row && row.in > 0 && row.out > 0;
+  }, 'stream usage in real Magpie');
+  pass('Real Magpie records token usage for a streamed Trae request');
   assert.equal(fs.readFileSync(control, 'utf8'), unchanged);
   pass('Client-side model selection and streaming work without changing Magpie configuration');
   await run(['provider', 'models', 'fixture', 'first', 'third']);

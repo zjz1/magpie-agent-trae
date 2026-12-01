@@ -25,10 +25,10 @@ jobs:
         include:
           - os: windows-latest
             asset: magpie-cli-windows-amd64.exe
-            sha256: bb075086a2f261f94df914f1a24e43f16a8d06b8a6684a4ce03f4daaad4a6bdf
+            sha256: 9e0169408edf4079b70297a929b48639e9c0ff32f4a24c54dac723ce628ad055
           - os: macos-15
             asset: magpie-cli-darwin-arm64
-            sha256: b923d160c0226c4a966e8c725ac0049624e4e56d5e318ad4b7880c5e9099639a
+            sha256: 3f6807c4fd1cd4d3ef7eebc1d8c113aaaddaa64cdba2e36ce3a04e54c32d563c
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -38,7 +38,7 @@ jobs:
           node-version: 24
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - name: Install and exercise the packed plugin with Magpie
         shell: pwsh
         env:
@@ -46,7 +46,7 @@ jobs:
           EXPECTED_SHA: ${{ matrix.sha256 }}
         run: |
           $bin = Join-Path $env:RUNNER_TEMP $env:ASSET
-          Invoke-WebRequest "https://github.com/yetone/magpie/releases/download/v0.1.4735/$env:ASSET" -OutFile $bin -MaximumRetryCount 3
+          Invoke-WebRequest "https://github.com/yetone/magpie/releases/download/v0.1.5282/$env:ASSET" -OutFile $bin -MaximumRetryCount 3
           if ((Get-FileHash -Algorithm SHA256 -LiteralPath $bin).Hash -ne $env:EXPECTED_SHA) { throw 'Unexpected Magpie checksum' }
           if (!$IsWindows) { chmod +x $bin }
           $stage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'packed-trae')

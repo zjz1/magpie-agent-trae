@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
-import { pipeline } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
+import { pipeline, Transform } from 'node:stream';
 
 export const DEFAULT_PORT = 3498;
 // This is a public marker for a loopback service, never an upstream key.
@@ -62,12 +63,100 @@ function fail(res, status, message) {
   json(res, status, { error: { type: 'magpie_trae_error', message } });
 }
 
+function tokenCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+export function normalizeUsage(raw, model = null) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const prompt = tokenCount(raw.prompt_tokens ?? raw.input_tokens);
+  const completion = tokenCount(raw.completion_tokens ?? raw.output_tokens);
+  const cacheRead = tokenCount(raw.prompt_tokens_details?.cached_tokens ?? raw.cache_read_input_tokens) ?? 0;
+  const cacheWrite = tokenCount(raw.prompt_tokens_details?.cache_write_tokens ?? raw.cache_creation_input_tokens) ?? 0;
+  const reasoning = tokenCount(raw.completion_tokens_details?.reasoning_tokens ?? raw.reasoning_tokens) ?? 0;
+  if (prompt == null && completion == null) return null;
+  return { promptTokens: prompt ?? 0, completionTokens: completion ?? 0, cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite, reasoningTokens: reasoning, model: typeof model === 'string' && model ? model : null,
+    at: new Date().toISOString() };
+}
+
+function payloadUsage(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const model = payload.model ?? payload.response?.model;
+  return normalizeUsage(payload.usage ?? payload.response?.usage, model);
+}
+
+export function createUsageTap(contentType = '') {
+  const sse = contentType.toLowerCase().startsWith('text/event-stream');
+  const decoder = new StringDecoder('utf8');
+  let pending = '', whole = '', event = [], last = null;
+  const take = payload => {
+    const usage = payloadUsage(payload);
+    if (usage) last = usage;
+  };
+  const flushEvent = () => {
+    if (!event.length) return;
+    const data = event.join('\n').trim();
+    event = [];
+    if (!data || data === '[DONE]') return;
+    try { take(JSON.parse(data)); } catch { /* A partial event is not usable for diagnostics. */ }
+  };
+  const line = raw => {
+    const text = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (!text) return flushEvent();
+    if (!text.startsWith('data:')) return;
+    const data = text.slice(5).trimStart();
+    event.push(data);
+    if (event.join('\n').trim() === '[DONE]') return flushEvent();
+    const joined = event.join('\n').trim();
+    try { JSON.parse(joined); flushEvent(); } catch { /* Keep reading a multiline event. */ }
+  };
+  const stream = new Transform({
+    transform(chunk, _encoding, callback) {
+      if (sse) {
+        pending += decoder.write(chunk);
+        for (let i; (i = pending.indexOf('\n')) >= 0;) {
+          line(pending.slice(0, i));
+          pending = pending.slice(i + 1);
+        }
+        if (pending.length > 1024 * 1024) pending = '';
+      } else if (whole.length <= 8 * 1024 * 1024) {
+        whole += decoder.write(chunk);
+      }
+      callback(null, chunk);
+    },
+    flush(callback) {
+      if (sse) {
+        pending += decoder.end();
+        if (pending) line(pending);
+        flushEvent();
+      } else if (whole) {
+        whole += decoder.end();
+        try { take(JSON.parse(whole)); } catch { /* A non-JSON body has no usage to report. */ }
+      }
+      callback();
+    },
+  });
+  return { stream, usage: () => last };
+}
+
+function requestUsage(body, enabled) {
+  if (!enabled || body.stream !== true) return false;
+  const existing = body.stream_options;
+  body.stream_options = existing && typeof existing === 'object' && !Array.isArray(existing)
+    ? { ...existing, include_usage: true }
+    : { include_usage: true };
+  return true;
+}
+
 export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, maxBodyBytes = 32 * 1024 * 1024,
-  upstreamTimeoutMs = 600000, onRequest = () => {}, nativeSync = true } = {}) {
+  upstreamTimeoutMs = 600000, onRequest = () => {}, nativeSync = true, includeUsage = true } = {}) {
   let lastRequest = null;
   let count = 0;
   let rejected = 0, lastRejection = null;
   let received = 0, lastInbound = null;
+  const usage = { requests: 0, withUsage: 0, zeroUsage: 0, promptTokens: 0, completionTokens: 0,
+    cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, last: null };
   const inFlight = new Set();
   const server = http.createServer(async (req, res) => {
     if (req.url !== '/health') {
@@ -90,7 +179,7 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
       try { c = readConnection(file, server.address()?.port ?? port); } catch (e) { error = e.message; }
       json(res, 200, { name: 'magpie-trae', version: VERSION, connected: !!c,
         sync: nativeSync ? syncStatus(path.join(path.dirname(file), 'sync-status.json')) : { state: 'manual' },
-        models: c?.models.map(m => ({ id: m.id, name: m.name })) ?? [], requests: count, lastRequest,
+        models: c?.models.map(m => ({ id: m.id, name: m.name })) ?? [], requests: count, lastRequest, usage,
         received, lastInbound, rejected, lastRejection, ...(error ? { error } : {}) });
       return;
     }
@@ -129,6 +218,7 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
     }
     if (!connection.models.some(m => m.id === body.model)) { fail(res, 404, 'This model is not in the Trae Magpie catalog. Select an available model in Trae.'); return; }
     if (res.destroyed) return;
+    const usageRequested = requestUsage(body, includeUsage);
     const encoded = Buffer.from(JSON.stringify(body));
     const started = Date.now();
     const headers = { authorization: `Bearer ${connection.gatewayKey}`, 'content-type': 'application/json',
@@ -142,15 +232,29 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
     if (sessionHeader) headers['x-magpie-session'] = req.headers[sessionHeader];
     const transport = connection.url.protocol === 'https:' ? https : http;
     let reported = false;
+    let usageTap = null;
     const report = status => {
       if (reported) return; reported = true;
+      const seen = usageTap?.usage() ?? null;
       lastRequest = { time: new Date().toISOString(), model: body.model, status,
         stream: !!body.stream, sessionHeader: sessionHeader ?? null,
         tools: Array.isArray(body.tools) ? body.tools.length : 0,
         images: body.messages.reduce((n, m) => n + (Array.isArray(m?.content) ? m.content.filter(c => c?.type === 'image_url').length : 0), 0),
         ...(typeof body.reasoning_effort === 'string' ? { reasoningEffort: body.reasoning_effort.slice(0, 24) } : {}),
-        durationMs: Date.now() - started };
+        usageRequested, usage: seen, durationMs: Date.now() - started };
       count++;
+      usage.requests++;
+      if (seen && (seen.promptTokens > 0 || seen.completionTokens > 0)) {
+        usage.withUsage++;
+        usage.promptTokens += seen.promptTokens;
+        usage.completionTokens += seen.completionTokens;
+        usage.cacheReadTokens += seen.cacheReadTokens;
+        usage.cacheWriteTokens += seen.cacheWriteTokens;
+        usage.reasoningTokens += seen.reasoningTokens;
+      } else if (status >= 200 && status < 300) {
+        usage.zeroUsage++;
+      }
+      usage.last = seen;
       try { onRequest(lastRequest); } catch { /* Observers do not affect requests. */ }
     };
     const upstream = transport.request(connection.url, { method: 'POST', headers }, response => {
@@ -158,8 +262,9 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
       const out = { 'cache-control': 'no-store', 'x-accel-buffering': 'no' };
       for (const name of ['content-type', 'content-encoding', 'retry-after']) if (response.headers[name]) out[name] = response.headers[name];
       res.writeHead(response.statusCode || 502, out);
-      // Raw streaming preserves fragmented tool arguments, images and usage.
-      pipeline(response, res, () => report(response.statusCode || 502));
+      // The tap only reads token counts; every chunk is forwarded unchanged.
+      usageTap = createUsageTap(String(response.headers['content-type'] || ''));
+      pipeline(response, usageTap.stream, res, () => report(response.statusCode || 502));
     });
     inFlight.add(upstream);
     upstream.once('close', () => inFlight.delete(upstream));
