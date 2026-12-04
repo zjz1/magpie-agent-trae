@@ -65,6 +65,10 @@ if (body.stream) {
 
 桥接还会以只读方式解析响应中的 usage，写入 `/health` 的 `usage` 和 `lastRequest.usage`，用于确认“上游到底有没有返回 token”。这不参与 Magpie 记账，也不保存提示词或回复正文。
 
+## 0.5.1 会话归因
+
+0.5.0 解决了「概览有 token、会话页没有 Trae」中的 token 部分；0.5.1 继续补上会话键。根因是 Trae 不发送 `X-Magpie-Session` 等会话头，usage 行因此没有 `session`。桥接现在会优先使用显式头或请求体中的会话 ID，否则用加盐的用户消息哈希和本地续接状态匹配或创建 `trae-...` 会话。详细设计和边界见 [`session-attribution.md`](session-attribution.md)。
+
 ## 验证
 
 ### 单元测试

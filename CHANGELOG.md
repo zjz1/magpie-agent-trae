@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1
+
+- Attribute Trae requests to Magpie’s Usage → Sessions view when Trae sends no session header.
+- Prefer explicit request headers, then request-body conversation IDs, then a salted first-user hash with a local continuation tracker.
+- Persist only session IDs, hashes, timestamps and call counts in `session-state.json`; keep the complete session-attribution history by default, with no age or count limit; never store prompt or reply text.
+- Add the `sessionAttribution` plugin option and automatic-attribution acceptance coverage against real Magpie.
+
 ## 0.5.0
 
 This release is based on [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae) v0.4.1 (commit `52c9f5b`); see `NOTICE.md`.

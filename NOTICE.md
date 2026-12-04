@@ -11,6 +11,8 @@
 - `magpie-trae usage` 用量查询命令；
 - 对应的单元测试、真实 Magpie 验收测试、文档和 CI。
 
+0.5.1 增加了 Trae 请求的自动会话归因：在 Trae 不发送会话头时，桥接使用请求体中的会话 ID，或根据首条用户文本的加盐哈希和本地续接状态生成稳定的 `X-Magpie-Session`。状态文件只保存会话 ID、哈希、时间和调用次数，不保存提示词或回复正文。
+
 模型目录同步、Trae 凭据读取、Trae 账号模型写入和恢复逻辑沿用上游实现。
 
 感谢 lmy414 和 magpie-agent-trae 原项目的所有贡献者，提供了 Trae CN 接入 Magpie 的模型同步、凭据处理和本地桥接基础。感谢 Magpie 提供 Agent 插件接口、网关、Usage 记录和 provider 路由能力。感谢 magpie-community/plugins 提供 Trae 登录信息解码的参考实现。
@@ -29,6 +31,8 @@
 This project is a modified version of [lmy414/magpie-agent-trae](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b37444e8e6cfa7c6dba44e1f05b82f3f0d`). The upstream project is MIT licensed.
 
 Version 0.5.0 adds streaming token accounting for Trae Chat Completions requests, usage diagnostics on the bridge `/health` endpoint, the `magpie-trae usage` command, and the related unit tests, real-Magpie acceptance coverage, documentation and CI.
+
+Version 0.5.1 adds automatic session attribution for Trae requests. When Trae sends no session header, the bridge uses a request-body conversation ID or derives a stable `X-Magpie-Session` from a salted first-user hash and local continuation state. The state file stores only session IDs, hashes, timestamps and call counts, never prompt or reply text.
 
 The model catalog sync, Trae credential handling, account model writes and rollback logic remain based on the upstream implementation.
 

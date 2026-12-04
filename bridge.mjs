@@ -5,6 +5,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
 import { pipeline, Transform } from 'node:stream';
+import { createSessionResolver } from './session.mjs';
 
 export const DEFAULT_PORT = 3498;
 // This is a public marker for a loopback service, never an upstream key.
@@ -150,7 +151,8 @@ function requestUsage(body, enabled) {
 }
 
 export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, maxBodyBytes = 32 * 1024 * 1024,
-  upstreamTimeoutMs = 600000, onRequest = () => {}, nativeSync = true, includeUsage = true } = {}) {
+  upstreamTimeoutMs = 600000, onRequest = () => {}, nativeSync = true, includeUsage = true,
+  sessionAttribution = true, sessionFile, sessionTtlMs } = {}) {
   let lastRequest = null;
   let count = 0;
   let rejected = 0, lastRejection = null;
@@ -158,6 +160,11 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
   const usage = { requests: 0, withUsage: 0, zeroUsage: 0, promptTokens: 0, completionTokens: 0,
     cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, last: null };
   const inFlight = new Set();
+  const stateFile = sessionFile === undefined && sessionAttribution
+    ? path.join(path.dirname(file), 'session-state.json')
+    : sessionFile;
+  const sessions = createSessionResolver({ enabled: sessionAttribution, file: stateFile,
+    ...(Number.isFinite(sessionTtlMs) ? { ttlMs: sessionTtlMs } : {}) });
   const server = http.createServer(async (req, res) => {
     if (req.url !== '/health') {
       received++;
@@ -223,13 +230,9 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
     const started = Date.now();
     const headers = { authorization: `Bearer ${connection.gatewayKey}`, 'content-type': 'application/json',
       'content-length': encoded.length, 'user-agent': `trae-local/${VERSION}`, accept: body.stream ? 'text/event-stream' : 'application/json' };
-    // Magpie stores up to 128 bytes. Reject longer IDs instead of merging prefixes.
-    const sessionHeader = ['x-magpie-session', 'x-magpie-conversation', 'x-session-id',
-      'session_id', 'session-id', 'x-conversation-id'].find(name => {
-      const id = req.headers[name];
-      return typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id);
-    });
-    if (sessionHeader) headers['x-magpie-session'] = req.headers[sessionHeader];
+    let session = null;
+    try { session = sessions.resolve(req.headers, body); } catch { /* Attribution is best-effort. */ }
+    if (session) headers['x-magpie-session'] = session.id;
     const transport = connection.url.protocol === 'https:' ? https : http;
     let reported = false;
     let usageTap = null;
@@ -237,7 +240,10 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
       if (reported) return; reported = true;
       const seen = usageTap?.usage() ?? null;
       lastRequest = { time: new Date().toISOString(), model: body.model, status,
-        stream: !!body.stream, sessionHeader: sessionHeader ?? null,
+        stream: !!body.stream, sessionHeader: session?.header ?? null,
+        sessionSource: session?.source ?? 'none',
+        messages: body.messages.length,
+        userMessages: body.messages.filter(message => message?.role === 'user').length,
         tools: Array.isArray(body.tools) ? body.tools.length : 0,
         images: body.messages.reduce((n, m) => n + (Array.isArray(m?.content) ? m.content.filter(c => c?.type === 'image_url').length : 0), 0),
         ...(typeof body.reasoning_effort === 'string' ? { reasoningEffort: body.reasoning_effort.slice(0, 24) } : {}),

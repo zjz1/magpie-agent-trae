@@ -2,9 +2,9 @@
 
 [中文](README.md)
 
-Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.5.0.
+Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.5.1.
 
-This project is a modified version of [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b`). The streaming usage accounting, diagnostics and documentation in 0.5.0 are maintained in this repository. See [`NOTICE.md`](NOTICE.md) for the original authors, contributors and third-party notices.
+This project is a modified version of [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b`). The streaming usage accounting in 0.5.0, session attribution in 0.5.1, diagnostics and documentation are maintained in this repository. See [`NOTICE.md`](NOTICE.md) for the original authors, contributors and third-party notices.
 
 ## Compatibility
 
@@ -29,10 +29,10 @@ The standard macOS locations are `/Applications/Trae CN.app` and `~/Applications
 Install and sign in to Trae CN, then configure a working model in Magpie. Install the plugin with this command.
 
 ```sh
-magpie plugin add "github:zjz1/magpie-agent-trae#v0.5.0"
+magpie plugin add "github:zjz1/magpie-agent-trae#v0.5.1"
 ```
 
-You can also download `magpie-agent-trae-0.5.0.tgz` from the release page, verify its SHA-256 checksum, and extract it. Run `magpie plugin add .` from the extracted `package` directory. [Releases](https://github.com/zjz1/magpie-agent-trae/releases)
+You can also download `magpie-agent-trae-0.5.1.tgz` from the release page, verify its SHA-256 checksum, and extract it. Run `magpie plugin add .` from the extracted `package` directory. [Releases](https://github.com/zjz1/magpie-agent-trae/releases)
 
 Enable Trae on Magpie’s Agents page. If Trae is hidden, expand the remaining agents at the bottom of the list. The plugin uses `dir: '~/.trae-cn'` for discovery on Windows and macOS. `~/.trae-cn` is Trae’s cross-platform product data directory.
 
@@ -112,13 +112,21 @@ Older Windows installs may have a loader appended to `out/main.js`. For a standa
 
 ## Sessions and usage
 
-Magpie records bridge requests under `trae-local`. The bridge maps a valid session ID to `X-Magpie-Session` so usage can be grouped across models within the same session. Requests without an ID count individually. The bridge does not import Trae’s local history. Magpie settings control conversation text recording.
+Magpie records bridge requests under `trae-local`. The Usage overview sums every request; the Sessions view only includes rows whose `session` is non-empty. Trae does not send a session header, so version 0.5.1 attributes each request automatically:
+
+- an explicit session header wins;
+- a request-body `initial_user_message_id` or `conversation_id` is used next when present;
+- otherwise the bridge matches local session state using a salted hash of the first user text, and creates a new `trae-...` ID when there is no match.
+
+The bridge stores only session IDs, hashes, timestamps and call counts, never prompts, replies or image bytes. The state file is `session-state.json` in the same directory. It is retained without an age or session-count limit by default, so all session-attribution records stay available; each record has a fixed upper bound, so the file grows linearly with the number of sessions. Set `"sessionAttribution": false` to disable automatic attribution; explicit headers still pass through. The bridge does not import Trae’s local history. Magpie settings control conversation text recording.
+
+See [`docs/session-attribution.md`](docs/session-attribution.md) for the root cause, limits and acceptance record.
 
 ### Token usage
 
 Trae uses native `/v1/chat/completions`. An OpenAI-compatible streaming endpoint returns token usage only when the request carries `stream_options.include_usage: true`; Trae does not send it by default. Version 0.4.1 therefore showed Trae requests on Magpie’s Requests page, but their `in`, `out`, and cost were often 0.
 
-Version 0.5.0 adds that field before forwarding. Magpie’s own usage sniffer then counts the call under `trae-local`. This does not use `POST /v1/magpie/usage/requests`: that endpoint is for calls that did not go through Magpie, and reporting these bridge calls again would double-count them.
+Version 0.5.0 adds that field before forwarding. Magpie’s own usage sniffer then counts the call under `trae-local`. This does not use `POST /v1/magpie/usage/requests`: that endpoint is for calls that did not go through Magpie, and reporting these bridge calls again would double-count them. Version 0.5.1 also attributes new requests to Magpie’s Sessions view; historical rows without a session are not rewritten.
 
 Restart Magpie after upgrading so the new bridge loads. Historical zero-token rows are not rewritten; only new requests carry tokens. Check the last 7 days with:
 
@@ -132,7 +140,7 @@ magpie-trae usage 7d --check
 
 If a provider rejects `stream_options`, set the plugin option `"includeUsage": false`. The bridge then stops adding it, but that provider may keep showing 0 tokens. See [`docs/usage-accounting.md`](docs/usage-accounting.md) for the root cause and verification record.
 
-After a request, run `node cli.mjs status` to see `lastRequest.sessionHeader` and `lastRequest.usage`. `sessionHeader` shows the header name the bridge recognized. `null` means the request had no usable session header.
+After a request, run `node cli.mjs status` to see `lastRequest.sessionHeader`, `lastRequest.sessionSource` and `lastRequest.usage`. `sessionHeader` shows the header name the bridge recognized and is `null` for automatic attribution. `sessionSource` is `header`, `body`, `first-user`, `continuation` or `none`.
 
 ## Diagnostics
 
@@ -143,6 +151,7 @@ Run `magpie-trae status` for bridge and sync status, `magpie-trae models` for mo
 | Connection configuration | `~/.config/magpie-trae/connection.json` |
 | Model recovery journal | `managed-models.json` in the same directory |
 | Sync status | `sync-status.json` in the same directory |
+| Session attribution state | `session-state.json` in the same directory |
 
 `~` denotes the current user’s home directory, which is `%USERPROFILE%` on Windows. `node cli.mjs restore-client` is only for the separate cleanup of 0.3.x Windows leftovers. To roll back model configuration, follow the uninstall steps above.
 
@@ -150,9 +159,9 @@ Connection configuration and recovery journals may contain credentials. For issu
 
 ## Development and validation
 
-Version 0.5.0 passed 70 unit tests on Windows. Run `npm test` with Node.js 20 or later. No npm dependencies are required. Use `npm pack` to check the package contents.
+Version 0.5.1 passed 85 unit tests on Windows. Run `npm test` with Node.js 20 or later. No npm dependencies are required. Use `npm pack` to check the package contents.
 
-`npm run acceptance` requires a local Magpie installation and its Bun host. The script uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, session grouping, streaming token usage, and Library restoration. Its fixture returns usage only when it receives `include_usage`, so it verifies that the bridge’s field actually makes Magpie record tokens. It does not call real model accounts.
+`npm run acceptance` requires a local Magpie installation and its Bun host. The script uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, explicit and automatic session grouping, streaming token usage, and Library restoration. Its fixture returns usage only when it receives `include_usage`, so it verifies that the bridge’s field actually makes Magpie record tokens. It does not call real model accounts.
 
 The long-session `3003 / SSE finish` error remains open. Diagnostics observed failed continuation after a tool result was submitted and HTTP 500 responses from Trae’s cloud. The root cause is unconfirmed.
 

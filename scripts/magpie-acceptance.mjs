@@ -63,9 +63,9 @@ let child;
 let output = '';
 const base = `http://127.0.0.1:${bridgePort}`;
 const health = async () => { try { return await (await fetch(`${base}/health`, { signal: AbortSignal.timeout(1000) })).json(); } catch { return {}; } };
-const send = (stream, model = 'fixture/first', sessionHeaders = {}) => fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: {
+const send = (stream, model = 'fixture/first', sessionHeaders = {}, messages = [{ role: 'user', content: 'fixture' }]) => fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: {
   authorization: `Bearer ${LOCAL_TOKEN}`, 'content-type': 'application/json', 'x-forwarded-for': 'fc00::1', ...sessionHeaders },
-  body: JSON.stringify({ model, stream, messages: [{ role: 'user', content: 'fixture' }] }) });
+  body: JSON.stringify({ model, stream, messages }) });
 const control = path.join(root, '.config/magpie-trae/connection.json');
 try {
   const data = windows ? path.join(env.APPDATA, 'Trae CN') : path.join(root, 'Library/Application Support/Trae CN');
@@ -134,11 +134,37 @@ try {
     if (!fs.existsSync(ledger)) return false;
     const rows = fs.readFileSync(ledger, 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line));
     const calls = rows.filter(row => row.agent === 'trae-local');
-    return calls.some(row => !row.session) &&
-      calls.filter(row => row.session === 'chat-a').length === 2 &&
+    return calls.filter(row => row.session === 'chat-a').length === 2 &&
       calls.filter(row => row.session === 'chat-b').length === 1;
   }, 'distinct and repeated Trae sessions in real Magpie usage');
-  pass('Real Magpie records two separate sessions and an unnamed call under trae-local');
+  pass('Real Magpie records explicit Trae sessions under trae-local');
+  const generatedFirst = [{ role: 'user', content: 'generated-alpha' }];
+  const generatedSecond = [...generatedFirst, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'generated-beta' }];
+  response = await send(false, 'fixture/first', {}, generatedFirst);
+  assert.equal(response.status, 200); assert.match(await response.text(), /accepted-first/);
+  response = await send(false, 'fixture/first', {}, generatedSecond);
+  assert.equal(response.status, 200); assert.match(await response.text(), /accepted-first/);
+  let generatedSession;
+  await until(() => {
+    if (!fs.existsSync(ledger)) return false;
+    const rows = fs.readFileSync(ledger, 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line));
+    const counts = new Map();
+    for (const row of rows) {
+      if (row.agent !== 'trae-local' || !row.session?.startsWith('trae-')) continue;
+      counts.set(row.session, (counts.get(row.session) || 0) + 1);
+    }
+    generatedSession = [...counts].find(([, count]) => count >= 2)?.[0];
+    return !!generatedSession;
+  }, 'generated Trae session in real Magpie usage');
+  await until(async () => {
+    const connection = JSON.parse(fs.readFileSync(control, 'utf8'));
+    const usage = await (await fetch(`http://127.0.0.1:${gatewayPort}/v1/magpie/usage?period=all`, {
+      headers: { authorization: `Bearer ${connection.gatewayKey}` },
+    })).json();
+    return usage.sessions?.some(session => session.id === generatedSession &&
+      session.agent === 'trae-local' && session.calls >= 2);
+  }, 'generated Trae session in the Magpie session aggregate');
+  pass('Real Magpie groups an automatically attributed Trae session');
   const unchanged = fs.readFileSync(control, 'utf8');
   response = await send(true, 'fixture/second', { 'x-magpie-session': 'stream-usage' });
   assert.equal(response.status, 200); assert.match(await response.text(), /accepted-second/);

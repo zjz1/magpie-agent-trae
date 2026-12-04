@@ -14,4 +14,4 @@ The bridge forwards with the Magpie gateway key from `~/.config/magpie-trae/conn
 - Do not paste it into issues.
 - Do not expose the bridge port through a reverse proxy.
 
-The usage diagnostics in `/health` contain token counts, timestamps and model IDs, never prompts or replies.
+The usage diagnostics in `/health` contain token counts, timestamps, model IDs, message counts and attribution source, never prompts or replies. The session attribution state at `~/.config/magpie-trae/session-state.json` contains only session IDs, salted message hashes, timestamps and call counts.

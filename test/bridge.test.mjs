@@ -76,7 +76,7 @@ test('does not forward Trae cloud headers, cookies, forwarding chains or caller 
 });
 
 test('uses explicit session IDs, isolates identical openings and reports only the header name', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, undefined, { sessionAttribution: false });
   for (const [headers, expected, source] of [
     [{ 'x-magpie-session': 'one', 'x-conversation-id': 'different' }, 'one', 'x-magpie-session'],
     [{ 'x-session-id': 'two' }, 'two', 'x-session-id'],
@@ -89,8 +89,40 @@ test('uses explicit session IDs, isolates identical openings and reports only th
     assert.equal(f.seen.at(-1).headers['x-magpie-session'], expected);
     const health = await (await fetch(f.base + '/health')).json();
     assert.equal(health.lastRequest.sessionHeader, source);
+    assert.equal(health.lastRequest.sessionSource, source ? 'header' : 'none');
     assert.equal(health.lastRequest.session, undefined);
   }
+});
+
+test('attributes generated Trae sessions across a growing conversation', async t => {
+  const f = await fixture(t);
+  const first = [{ role: 'user', content: 'generated-alpha' }];
+  const second = [...first, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'generated-beta' }];
+  await (await f.send({ messages: first })).text();
+  const id = f.seen[0].headers['x-magpie-session'];
+  assert.match(id, /^trae-[a-f0-9]{24}$/);
+  let health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.lastRequest.sessionHeader, null);
+  assert.equal(health.lastRequest.sessionSource, 'first-user');
+  assert.equal(health.lastRequest.userMessages, 1);
+  await (await f.send({ messages: second })).text();
+  assert.equal(f.seen[1].headers['x-magpie-session'], id);
+  health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.lastRequest.sessionSource, 'continuation');
+  assert.equal(health.lastRequest.userMessages, 2);
+  await (await f.send({ messages: [{ role: 'user', content: 'generated-gamma' }] })).text();
+  assert.notEqual(f.seen[2].headers['x-magpie-session'], id);
+});
+
+test('uses explicit conversation IDs from the request body', async t => {
+  const f = await fixture(t);
+  await (await f.send({ initial_user_message_id: '6b1256c2c98c08db4244b46d' })).text();
+  assert.equal(f.seen[0].headers['x-magpie-session'], 'trae-6b1256c2c98c08db4244b46d');
+  let health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.lastRequest.sessionHeader, null);
+  assert.equal(health.lastRequest.sessionSource, 'body');
+  await (await f.send({ metadata: { conversation_id: 'chat-42' } })).text();
+  assert.equal(f.seen[1].headers['x-magpie-session'], 'trae-chat-42');
 });
 
 test('adds stream usage and reports token counts without changing the stream', async t => {

@@ -1,7 +1,7 @@
 {
   "name": "magpie-agent-trae",
-  "version": "0.5.0",
-  "description": "Use Magpie models in Trae CN with native model synchronization, streaming token usage and usage diagnostics",
+  "version": "0.5.1",
+  "description": "Use Magpie models in Trae CN with native model synchronization, streaming token usage, session attribution and usage diagnostics",
   "type": "module",
   "main": "./index.mjs",
   "files": [
@@ -9,6 +9,7 @@
     "index.mjs",
     "installation.mjs",
     "bridge.mjs",
+    "session.mjs",
     "usage.mjs",
     "cli.mjs",
     "README.md",
@@ -47,7 +48,8 @@
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iIzI0RERBMyI+PHRpdGxlPlRSQUU8L3RpdGxlPjxwYXRoIGQ9Ik0yNCAyMC41NDFIMy40Mjh2LTMuNDI2SDBWMy40aDI0VjIwLjU0ek0zLjQyOCAxNy4xMTVoMTcuMTQ0VjYuODI3SDMuNDI4djEwLjI4OHptOC41NzMtNS4xOTZsLTIuNDI1IDIuNDI0LTIuNDI0LTIuNDI0IDIuNDI0LTIuNDI0IDIuNDI1IDIuNDI0em02Ljg1Ny0uMDAxbC0yLjQyNCAyLjQyMy0yLjQyNS0yLjQyMyAyLjQyNS0yLjQyNSAyLjQyNCAyLjQyNXoiLz48L3N2Zz4K",
     "options": {
       "port": 3498,
-      "includeUsage": true
+      "includeUsage": true,
+      "sessionAttribution": true
     },
     "name": "Trae CN (Magpie models)"
   },
