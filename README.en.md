@@ -29,12 +29,35 @@ The standard macOS locations are `/Applications/Trae CN.app` and `~/Applications
 Install and sign in to Trae CN, then configure a working model in Magpie. Install the plugin with this command.
 
 ```sh
-magpie plugin add "github:zjz1/magpie-agent-trae#v0.5.1"
+magpie plugin add "github:zjz1/magpie-agent-trae"
 ```
 
 You can also download `magpie-agent-trae-0.5.1.tgz` from the release page, verify its SHA-256 checksum, and extract it. Run `magpie plugin add .` from the extracted `package` directory. [Releases](https://github.com/zjz1/magpie-agent-trae/releases)
 
+The GitHub command above has no `#tag`, so it follows the repository's default branch. A fixed tag such as `#v0.5.1` is useful for exact reproducibility, but it stays on that tag and will not discover newer commits. GitHub plugins do not update silently by default; to let Magpie update this one automatically, run:
+
+```sh
+magpie plugin autoupdate magpie-agent-trae on
+```
+
 Enable Trae on Magpie’s Agents page. If Trae is hidden, expand the remaining agents at the bottom of the list. The plugin uses `dir: '~/.trae-cn'` for discovery on Windows and macOS. `~/.trae-cn` is Trae’s cross-platform product data directory.
+
+### Upgrading from 0.5.0
+
+Check whether the installed spec is pinned to a tag:
+
+```sh
+magpie plugin list --json
+```
+
+If the spec contains `#v0.5.0` or `#v0.5.1`, it will not discover later commits. Reinstall without a tag and enable Magpie's automatic updates:
+
+```sh
+magpie plugin add "github:zjz1/magpie-agent-trae"
+magpie plugin autoupdate magpie-agent-trae on
+```
+
+If you prefer manual updates, still reinstall with the command above, then run `magpie plugin update` when needed. That command updates every installed plugin, not only this one.
 
 ### Native sync
 

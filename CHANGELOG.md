@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Clarify GitHub installation without a fixed tag and document `magpie plugin autoupdate`.
+- Add upgrade instructions for users still pinned to `v0.5.0`.
+
 ## 0.5.1
 
 - Attribute Trae requests to Magpie’s Usage → Sessions view when Trae sends no session header.
