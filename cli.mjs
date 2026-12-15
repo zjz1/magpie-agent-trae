@@ -2,11 +2,11 @@
 import { createBridge, DEFAULT_PORT, LOCAL_TOKEN } from './bridge.mjs';
 import { restoreLegacyClientRefresh } from './legacy-client-refresh.mjs';
 import { installation } from './installation.mjs';
-import { fetchTraeUsage, formatUsageSummary } from './usage.mjs';
+import { fetchTraeUsage, formatUsageSummary, usageCheckExitCode } from './usage.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { createSessionResolver } from './session.mjs';
-import { syncModels } from './sync.mjs';
+import { cleanupModels, syncModels } from './sync.mjs';
 
 const command = process.argv[2] || 'status';
 const port = Number(process.env.MAGPIE_TRAE_PORT || DEFAULT_PORT);
@@ -41,6 +41,17 @@ if (command === 'setup') {
       process.exitCode = 1;
     }
   }
+} else if (command === 'cleanup') {
+  const apply = process.argv.slice(3).includes('--apply');
+  try {
+    const client = installation();
+    const result = await cleanupModels({ app: client.app, apply });
+    console.log(JSON.stringify(result, null, 2));
+    if (result.state === 'partial') process.exitCode = 2;
+  } catch (error) {
+    console.error(JSON.stringify({ state: 'failed', code: /^[a-z_0-9]+$/.test(error.message) ? error.message : 'trae_cleanup_failed' }, null, 2));
+    process.exitCode = 1;
+  }
 } else if (command === 'sessions') {
   const args = process.argv.slice(3);
   const file = process.env.MAGPIE_TRAE_SESSION_FILE || path.join(os.homedir(), '.config/magpie-trae/session-state.json');
@@ -59,13 +70,14 @@ if (command === 'setup') {
   const args = process.argv.slice(3);
   const json = args.includes('--json');
   const check = args.includes('--check');
+  const all = args.includes('--all');
   const period = args.find(value => !value.startsWith('--')) || '30d';
   try {
-    const summary = await fetchTraeUsage({ period });
+    const summary = await fetchTraeUsage({ period, all });
     console.log(json ? JSON.stringify(summary, null, 2) : formatUsageSummary(summary));
-    if (check && (summary.total === 0 || summary.zeroTokens > 0)) process.exitCode = 2;
+    if (check) process.exitCode = usageCheckExitCode(summary);
   } catch (e) {
     console.error(e.message);
     process.exitCode = 1;
   }
-} else { console.error('Usage: magpie-trae status|models|sync|usage [today|7d|30d|all] [--json] [--check]|sessions list|sessions explain <session-id>|setup|serve|restore-client'); process.exitCode = 1; }
+} else { console.error('Usage: magpie-trae status|models|sync|cleanup [--apply]|usage [today|7d|30d|all] [--json] [--check] [--all]|sessions list|sessions explain <session-id>|setup|serve|restore-client'); process.exitCode = 1; }

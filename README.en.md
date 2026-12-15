@@ -2,11 +2,11 @@
 
 [中文](README.md)
 
-Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.5.2.
+Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.5.3, including paginated usage, credential-rotation detection, batch write backoff and stale-entry cleanup.
 
-This project is a modified version of [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b`). The streaming usage accounting in 0.5.0, session attribution in 0.5.1, diagnostics and documentation are maintained in this repository. See [`NOTICE.md`](NOTICE.md) for the original authors, contributors and third-party notices.
+This project is a modified version of [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b`). Usage accounting, session attribution, diagnostics, compatibility work and documentation are maintained in this project. See [`NOTICE.md`](NOTICE.md) for the original authors, contributors and third-party notices.
 
-Version 0.5.2 supports verified Windows 3.4.28/3.4.33/3.4.36 and macOS 3.4.28/3.4.32 native layouts, including single-library builds. Windows 3.4.36 passed real catalog credential verification, model write/readback, and provider add/remove synchronization on the development machine; macOS changes have fixture-level verification only.
+Native-layout support currently covers Windows 3.4.28/3.4.33/3.4.36 and macOS 3.4.28/3.4.32, including single-library builds. Windows 3.4.36 has passed real catalog credential verification, model write/readback and provider add/remove synchronization. macOS layout support has fixture-level verification only.
 
 ## Compatibility
 
@@ -14,14 +14,17 @@ Native sync requires a verified or candidate Trae CN build. The sync process che
 
 | Platform and Trae CN version | Integration | Validation |
 | --- | --- | --- |
-| Windows 3.4.18 | Native sync on verified installs | Catalog sync and DeepSeek chat were verified in 0.3.x. |
-| Windows 3.4.20 | Native sync on verified installs | Model creation, updates, deletion, and readback were verified in 0.3.x. |
-| Windows 3.4.24 | Native sync on verified installs | In 0.4.0, credentials and the sign-in session were verified. A temporary model was added, listed, and deleted using a real account, and the test entry was cleaned up. |
-| Windows 3.4.25 (build 2.3.108162) | Native sync on verified installs | Verified background sync and Trae account catalog readback for four existing models. |
-| Windows 3.4.36 | Native sync with a single `harness.dll` | Verified on the development machine with real catalog credential proof, write/readback of eight models, and provider add/remove synchronization. |
-| macOS 3.4.20 | Native sync on standard installs | The reviewer verified model addition and removal, confirmed that client files were unchanged, and verified that the application’s code signature remained valid. |
+| Windows 3.4.18 | Native sync on verified installs | Catalog sync and DeepSeek chat are verified. |
+| Windows 3.4.20 | Native sync on verified installs | Model creation, updates, deletion and readback are verified. |
+| Windows 3.4.24 | Native sync on verified installs | Credentials and the sign-in session are verified. A temporary model created during testing was removed. |
+| Windows 3.4.25 (build 2.3.108162) | Native sync on verified installs | Background sync and Trae account catalog readback are verified for four existing models. |
+| Windows 3.4.28 | Native sync on verified installs | Native-layout and credential-scanner unit tests pass; the client itself has not been tested. |
+| Windows 3.4.33 | Native sync with a single `harness.dll` | Installation discovery, native-library hashes and read-only credential adaptation are verified; model-catalog write regression is still pending. |
+| Windows 3.4.36 | Native sync with a single `harness.dll` | Real catalog credential verification, eight-model write/readback and provider add/remove synchronization have passed. |
+| macOS 3.4.20 | Native sync on standard installs | Model addition and removal are verified, including unchanged client files and a valid application code signature. |
+| macOS 3.4.28, 3.4.32 | Native sync on standard installs | Layout unit tests only; not yet verified on macOS hardware. |
 | Other versions or builds (including macOS 3.4.24 and 3.4.25) | Manual setup | Native sync is unverified. |
-| Linux | Desktop integration is unverified | CI runs portable unit tests. |
+| Linux | Desktop integration is unverified | Portable unit tests can run on Linux. |
 
 The standard Windows path is `%LOCALAPPDATA%\Programs\Trae CN`. The plugin also discovers Windows installs registered at other paths. For a moved installation, set `TRAE_APP` to the resources directory containing `product.json`. Thanks to CN-P5 for sharing the Windows multi-drive discovery approach in [Magpie Trae Evergreen](https://github.com/CN-P5/magpie-trae-evergreen).
 
@@ -35,9 +38,9 @@ Install and sign in to Trae CN, then configure a working model in Magpie. Instal
 magpie plugin add "github:zjz1/magpie-agent-trae"
 ```
 
-You can also download `magpie-agent-trae-0.5.1.tgz` from the release page, verify its SHA-256 checksum, and extract it. Run `magpie plugin add .` from the extracted `package` directory. [Releases](https://github.com/zjz1/magpie-agent-trae/releases)
+You can also download the current `magpie-agent-trae-<version>.tgz` from the release page, verify its SHA-256 checksum, and extract it. Run `magpie plugin add .` from the extracted `package` directory. [Releases](https://github.com/zjz1/magpie-agent-trae/releases)
 
-The GitHub command above has no `#tag`, so it follows the repository's default branch. A fixed tag such as `#v0.5.1` is useful for exact reproducibility, but it stays on that tag and will not discover newer commits. GitHub plugins do not update silently by default; to let Magpie update this one automatically, run:
+The GitHub command above has no `#tag`, so it follows the repository's default branch. A fixed tag such as `#vX.Y.Z` is useful for exact reproducibility, but it stays on that tag and will not discover newer commits. GitHub plugins do not update silently by default; to let Magpie update this one automatically, run:
 
 ```sh
 magpie plugin autoupdate magpie-agent-trae on
@@ -45,7 +48,7 @@ magpie plugin autoupdate magpie-agent-trae on
 
 Enable Trae on Magpie’s Agents page. If Trae is hidden, expand the remaining agents at the bottom of the list. The plugin uses `dir: '~/.trae-cn'` for discovery on Windows and macOS. `~/.trae-cn` is Trae’s cross-platform product data directory.
 
-### Upgrading from 0.5.0
+### Upgrading an older or pinned installation
 
 Check whether the installed spec is pinned to a tag:
 
@@ -53,7 +56,7 @@ Check whether the installed spec is pinned to a tag:
 magpie plugin list --json
 ```
 
-If the spec contains `#v0.5.0` or `#v0.5.1`, it will not discover later commits. Reinstall without a tag and enable Magpie's automatic updates:
+If the spec contains any fixed `#vX.Y.Z` tag, it will not discover later commits. Reinstall without a tag and enable Magpie's automatic updates:
 
 ```sh
 magpie plugin add "github:zjz1/magpie-agent-trae"
@@ -129,6 +132,10 @@ The sync process watches the connection configuration, with a 5-second check and
 
 The plugin records each pending write before calling the API, then verifies it by reading the catalog. If a response is lost, the next sync checks the catalog before deciding whether to retry. On removal or disconnect, the plugin acts only on entries in the journal. It preserves user-edited entries and reports `model_edited_in_trae`. If the account changes, the plugin stops using the old account’s journal.
 
+Batch model writes are spaced about 250ms apart by default. Limited backoff is applied to 429, 5xx and explicit temporary network failures. If an add cannot be verified by reading the catalog back, it stays pending for the next reconciliation instead of being retried blindly in the same batch.
+
+If an old port or installation left unused `· Magpie` entries, run `magpie-trae cleanup` to preview them. It considers only loopback entries that are not journaled, not in the current selection and whose bridge does not answer. Deletion happens only with the explicit `magpie-trae cleanup --apply` command.
+
 ## Rollback and uninstall
 
 - For manual setup, disable Trae in Magpie and remove unwanted manual entries under **Settings → Models** in Trae before uninstalling.
@@ -144,7 +151,7 @@ Older Windows installs may have a loader appended to `out/main.js`. For a standa
 
 Magpie records bridge requests under `trae-local`. The Usage overview sums every request; the Sessions view only includes rows whose `session` is non-empty. The bridge attributes each request automatically:
 
-0.5.2 adds request-correlated read-only Trae session lookup, multiple fingerprint snapshots for compacted histories, and conservative handling of ambiguous requests. It does not infer identity from the active window or a short time interval. A compacted request containing only one brand-new summary and no request-level correlation ID still creates a conservative new session. Set `"traeSessionSource": false` to disable only log correlation, or `"sessionAttribution": false` to disable all generated attribution. Historical usage is never rewritten.
+The bridge uses request-correlated read-only Trae session lookup, multiple fingerprint snapshots for compacted histories, and conservative handling of ambiguous requests. It does not infer identity from the active window or a short time interval. A compacted request containing only one brand-new summary and no request-level correlation ID still creates a conservative new session. Set `"traeSessionSource": false` to disable only log correlation, or `"sessionAttribution": false` to disable all generated attribution. Historical usage is never rewritten.
 
 - an explicit session header wins;
 - a request-body `initial_user_message_id` or `conversation_id` is used next when present;
@@ -156,9 +163,9 @@ See [`docs/session-attribution.md`](docs/session-attribution.md) for the root ca
 
 ### Token usage
 
-Trae uses native `/v1/chat/completions`. An OpenAI-compatible streaming endpoint returns token usage only when the request carries `stream_options.include_usage: true`; Trae does not send it by default. Version 0.4.1 therefore showed Trae requests on Magpie’s Requests page, but their `in`, `out`, and cost were often 0.
+Trae uses native `/v1/chat/completions`. An OpenAI-compatible streaming endpoint returns token usage only when the request carries `stream_options.include_usage: true`; Trae does not send it by default. Without that field, a call can still appear on Magpie’s Requests page while its `in`, `out` and cost remain 0.
 
-Version 0.5.0 adds that field before forwarding. Magpie’s own usage sniffer then counts the call under `trae-local`. This does not use `POST /v1/magpie/usage/requests`: that endpoint is for calls that did not go through Magpie, and reporting these bridge calls again would double-count them. Version 0.5.1 also attributes new requests to Magpie’s Sessions view; historical rows without a session are not rewritten.
+The bridge adds that field before forwarding. Magpie’s own usage sniffer then counts the call under `trae-local`. This does not use `POST /v1/magpie/usage/requests`: that endpoint is for calls that did not go through Magpie, and reporting these bridge calls again would double-count them. The bridge also attributes new requests to Magpie’s Sessions view; historical rows without a session are not rewritten.
 
 Restart Magpie after upgrading so the new bridge loads. Historical zero-token rows are not rewritten; only new requests carry tokens. Check the last 7 days with:
 
@@ -166,9 +173,10 @@ Restart Magpie after upgrading so the new bridge loads. Historical zero-token ro
 magpie-trae usage 7d
 magpie-trae usage 30d --json
 magpie-trae usage 7d --check
+magpie-trae usage 30d --all
 ```
 
-`--check` exits with code 2 when it finds zero-token rows or no records, which is useful in scripts. The bridge also exposes the latest request’s token counts in `/health` as `usage` and `lastRequest.usage`.
+The command probes the total first, then reads at most 500 rows per page. The default safety limit is 5,000 rows; `--all` raises it to 100,000. Results are marked incomplete when the safety limit is reached or the total changes during pagination. `--check` exits with code 2 when there are no records, any zero-token rows or an incomplete result, so scripts do not receive a false pass from a sample. The bridge also exposes the latest request’s token counts in `/health` as `usage` and `lastRequest.usage`.
 
 If a provider rejects `stream_options`, set the plugin option `"includeUsage": false`. The bridge then stops adding it, but that provider may keep showing 0 tokens. See [`docs/usage-accounting.md`](docs/usage-accounting.md) for the root cause and verification record.
 
@@ -176,7 +184,7 @@ After a request, run `node cli.mjs status` to see `lastRequest.sessionHeader`, `
 
 ## Diagnostics
 
-Run `magpie-trae status` for bridge and sync status, `magpie-trae sync` for an immediate reconciliation, `magpie-trae models` for models available through the bridge, and `magpie-trae usage 30d` for Trae rows on Magpie’s Usage page. From a source checkout, use `node cli.mjs status`, `node cli.mjs sync`, `node cli.mjs models`, and `node cli.mjs usage 30d`.
+Run `magpie-trae status` for bridge and sync status, `magpie-trae sync` for an immediate reconciliation, `magpie-trae cleanup` to preview stale loopback entries, `magpie-trae models` for models available through the bridge, and `magpie-trae usage 30d` for Trae rows on Magpie’s Usage page. From a source checkout, use the corresponding `node cli.mjs` subcommands.
 
 | File | Location |
 | --- | --- |
@@ -191,9 +199,9 @@ Connection configuration and recovery journals may contain credentials. For issu
 
 ## Development and validation
 
-Run `npm test` with Node.js 20 or later. No npm dependencies are required. Use `npm pack` to check the package contents. Version 0.5.2 retains bounded per-session fingerprint snapshots, supports verified Windows 3.4.33 and macOS 3.4.32 single-library layouts, and adds read-only session diagnostics. macOS compatibility has only fixture-level verification.
+Run `npm test` with Node.js 20 or later. No npm dependencies are required. Use `npm pack` to check the package contents. macOS compatibility has fixture-level verification only.
 
-`npm run acceptance` requires a local Magpie installation and its Bun host. The script uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, explicit and automatic session grouping, streaming token usage, and Library restoration. Its fixture returns usage only when it receives `include_usage`, so it verifies that the bridge’s field actually makes Magpie record tokens. It does not call real model accounts.
+`npm run acceptance` requires an installed Magpie and its Bun host. The script uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, explicit and automatic session grouping, streaming token usage, usage pagination and Library restoration. Its fixture returns usage only when it receives `include_usage`, so it verifies that the bridge’s field actually makes Magpie record tokens. It does not call real model accounts.
 
 The long-session `3003 / SSE finish` error remains open. Diagnostics observed failed continuation after a tool result was submitted and HTTP 500 responses from Trae’s cloud. The root cause is unconfirmed.
 

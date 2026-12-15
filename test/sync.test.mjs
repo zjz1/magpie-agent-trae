@@ -5,12 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { syncModels, syncPaths, modelRequest, desiredRevision, startModelSync } from '../sync.mjs';
+import { cleanupModels, isLoopbackURL, syncModels, syncPaths, modelRequest, desiredRevision, startModelSync } from '../sync.mjs';
 import { TraeAPI, readSession } from '../trae-api.mjs';
 import { encodeCredential, decodeCredential } from '../trae-local-token.mjs';
+import { LOCAL_TOKEN } from '../bridge.mjs';
 
 const copy = value => JSON.parse(JSON.stringify(value));
 const fixtureAK = 'fixture-native-encoded-key';
+const FAST_SYNC = { writeDelayMs: 0, retryBaseMs: 0, retryMaxMs: 0, refreshDelayMs: 0 };
 const models = [{ id: 'fixture/one', name: 'One', context: 128000, output: 16000, images: true, efforts: ['low', 'high'] },
   { id: 'fixture/two', name: 'Two', context: 64000, output: 8000, images: false, efforts: [] }];
 
@@ -45,7 +47,7 @@ function setup(t) {
   const write = (list = models) => fs.writeFileSync(paths.control, JSON.stringify({ version: 2, gatewayKey: 'fixture', models: list }));
   write();
   const api = new MemoryAPI();
-  const sync = () => syncModels({ paths, apiFactory: () => api, credentialFactory: () => fixtureAK });
+  const sync = () => syncModels({ paths, apiFactory: () => api, credentialFactory: () => fixtureAK, ...FAST_SYNC });
   t.after(() => {
     assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
     fs.rmSync(root, { recursive: true, force: true });
@@ -83,7 +85,7 @@ test('a candidate credential must decode an existing catalog entry before any wr
     ak: encodeCredential('existing-account-key', candidate), name: 'Existing', baseURL: 'http://127.0.0.1/v1',
     status: true, detail: {} });
   const result = await syncModels({ paths: f.paths, apiFactory: () => f.api,
-    credentialFactory: () => fixtureAK, profileFactory: () => candidate });
+    credentialFactory: () => fixtureAK, profileFactory: () => candidate, ...FAST_SYNC });
   assert.equal(result.state, 'synced');
   assert.equal(candidate.verified, true);
   assert.equal(candidate.trust, 'cryptographically_verified');
@@ -94,7 +96,7 @@ test('an unverified candidate cannot write when no existing credential proves it
   const candidate = { id: 'candidate-v1', key: Buffer.alloc(32, 0x62), aad: Buffer.from('candidate-aad'),
     verified: false, trust: 'candidate' };
   await assert.rejects(syncModels({ paths: f.paths, apiFactory: () => f.api,
-    credentialFactory: () => fixtureAK, profileFactory: () => candidate }), /trae_credential_profile_unverified/);
+    credentialFactory: () => fixtureAK, profileFactory: () => candidate, ...FAST_SYNC }), /trae_credential_profile_unverified/);
   assert.equal(f.api.writes.length, 0);
 });
 
@@ -107,7 +109,7 @@ test('a candidate with the wrong key refuses existing credentials before any wri
     ak: encodeCredential('existing-account-key', other), name: 'Existing', baseURL: 'http://127.0.0.1/v1',
     status: true, detail: {} });
   await assert.rejects(syncModels({ paths: f.paths, apiFactory: () => f.api,
-    credentialFactory: () => fixtureAK, profileFactory: () => candidate }), /trae_credential_key_unverified/);
+    credentialFactory: () => fixtureAK, profileFactory: () => candidate, ...FAST_SYNC }), /trae_credential_key_unverified/);
   assert.equal(f.api.writes.length, 0);
 });
 
@@ -135,7 +137,7 @@ test('manual sync monitoring replaces stale status and tracks catalog changes', 
 test('native sync monitoring applies a changed connection without waiting for reconciliation interval', async t => {
   const f = setup(t);
   const monitor = startModelSync({ paths: f.paths, nativeSync: true, interval: 60000,
-    apiFactory: () => f.api, credentialFactory: () => fixtureAK });
+    apiFactory: () => f.api, credentialFactory: () => fixtureAK, ...FAST_SYNC });
   t.after(() => monitor.stop());
   await monitor.ready;
   assert.equal(f.api.entries.length, 2);
@@ -180,7 +182,7 @@ test('metadata and status updates preserve the key by omitting ak, as the native
 test('an unavailable verified credential profile prevents cloud writes', async t => {
   const f = setup(t);
   await assert.rejects(syncModels({ paths: f.paths, apiFactory: () => f.api,
-    credentialFactory: () => { throw new Error('trae_credential_build_unsupported'); } }), /trae_credential_build_unsupported/);
+    credentialFactory: () => { throw new Error('trae_credential_build_unsupported'); }, ...FAST_SYNC }), /trae_credential_build_unsupported/);
   assert.equal(f.api.writes.length, 0);
 });
 
@@ -281,6 +283,8 @@ test('version 1 journal upgrades the local marker without duplicating native IDs
   const state = f.state(); state.version = 1;
   for (const entry of f.api.entries) {
     entry.ak = 'old-development-marker';
+    delete state.entries[entry.model].lastConfig;
+    delete state.entries[entry.model].lastCredential;
     state.entries[entry.model].last = JSON.stringify({ model: entry.model, name: entry.name,
       baseURL: entry.baseURL, status: entry.status, detail: entry.detail });
   }
@@ -548,4 +552,149 @@ test('a recorded tenant change is rejected even when the journal has only pendin
   await assert.rejects(f.sync(), /trae_journal_scope_changed/);
   assert.deepEqual(f.state(), state);
   assert.equal(f.api.writes.length, writes);
+});
+
+test('v2 journal migration accepts a plugin credential re-encoding without a manual-edit warning', async t => {
+  const f = setup(t);
+  const profile = { key: Buffer.alloc(32, 0x61), aad: Buffer.from('fixture-aad'), verified: true, trust: 'verified' };
+  const first = encodeCredential(LOCAL_TOKEN, profile);
+  const second = encodeCredential(LOCAL_TOKEN, profile);
+  assert.notEqual(first, second);
+  await syncModels({ paths: f.paths, apiFactory: () => f.api, credentialFactory: () => first,
+    profileFactory: () => profile, ...FAST_SYNC });
+  const state = f.state();
+  for (const managed of Object.values(state.entries)) {
+    delete managed.lastConfig;
+    delete managed.lastCredential;
+  }
+  fs.writeFileSync(f.paths.state, JSON.stringify(state));
+  const result = await syncModels({ paths: f.paths, apiFactory: () => f.api, credentialFactory: () => second,
+    profileFactory: () => profile, ...FAST_SYNC });
+  assert.deepEqual(result.warnings, []);
+  assert.ok(f.api.entries.every(entry => entry.ak === second));
+  assert.ok(Object.values(f.state().entries).every(entry => /^[a-f0-9]{64}$/.test(entry.lastCredential)));
+});
+
+test('a user credential encrypted with the native profile is preserved and reported', async t => {
+  const f = setup(t);
+  const profile = { key: Buffer.alloc(32, 0x62), aad: Buffer.from('fixture-user-aad'), verified: true, trust: 'verified' };
+  const pluginAK = encodeCredential(LOCAL_TOKEN, profile);
+  await syncModels({ paths: f.paths, apiFactory: () => f.api, credentialFactory: () => pluginAK,
+    profileFactory: () => profile, ...FAST_SYNC });
+  f.api.entries[0].ak = encodeCredential('user-owned-key', profile);
+  const before = copy(f.api.entries), writes = f.api.writes.length;
+  const result = await syncModels({ paths: f.paths, apiFactory: () => f.api, credentialFactory: () => pluginAK,
+    profileFactory: () => profile, ...FAST_SYNC });
+  assert.equal(result.warnings[0].code, 'model_edited_in_trae');
+  assert.deepEqual(f.api.entries, before);
+  assert.equal(f.api.writes.length, writes);
+});
+
+test('a same-name loopback entry prevents creating a second model with the same display name', async t => {
+  const f = setup(t);
+  f.api.entries.push({ id: '500', model: 'other/model', provider: 'custom_openai_compatible',
+    ak: fixtureAK, name: `${models[0].name} · Magpie`, baseURL: 'http://127.0.0.1:4999/v1/chat/completions',
+    status: true, config: { auth_type: 0 }, detail: {} });
+  const result = await f.sync();
+  assert.deepEqual(result.warnings, [{ model: models[0].id, code: 'duplicate_display_name' }]);
+  assert.equal(f.api.entries.filter(entry => entry.name === `${models[0].name} · Magpie`).length, 1);
+  assert.equal(f.api.entries.some(entry => entry.model === models[0].id), false);
+});
+
+test('cleanup previews dead unmanaged loopback entries and only deletes with apply', async t => {
+  const f = setup(t);
+  f.write([]);
+  fs.writeFileSync(f.paths.state, JSON.stringify({ version: 2, account: 'fixture-account',
+    entries: { 'journaled/model': { id: '13', created: true } }, pending: null }));
+  const entry = (id, model, name, port) => ({ id, model, provider: 'custom_openai_compatible', ak: fixtureAK,
+    name, baseURL: `http://127.0.0.1:${port}/v1/chat/completions`, status: true, config: {}, detail: {} });
+  f.api.entries = [
+    entry('10', 'old/model', 'Old · Magpie', 3999),
+    entry('11', 'active/model', 'Active · Magpie', 3498),
+    entry('12', 'selected/model', 'Selected · Magpie', 3998),
+    entry('13', 'journaled/model', 'Journaled · Magpie', 3997),
+  ];
+  fs.writeFileSync(f.paths.control, JSON.stringify({ version: 2, gatewayKey: 'fixture',
+    models: [{ id: 'selected/model', name: 'Selected', context: 1000, output: 100, images: false, efforts: [] }] }));
+  const fetchImpl = async url => {
+    if (new URL(String(url)).port === '3498') return { ok: true, json: async () => ({ name: 'magpie-trae' }) };
+    throw new Error('offline');
+  };
+  assert.equal(isLoopbackURL('http://127.0.0.1:3498/v1/chat/completions'), true);
+  assert.equal(isLoopbackURL('https://example.com/v1/chat/completions'), false);
+  const preview = await cleanupModels({ paths: f.paths, apiFactory: () => f.api, fetchImpl, ...FAST_SYNC });
+  assert.equal(preview.state, 'preview');
+  assert.deepEqual(preview.candidates.map(item => item.id), ['10']);
+  assert.deepEqual(preview.kept.map(item => item.reason).sort(), ['active_bridge', 'managed', 'selected']);
+  assert.equal(f.api.writes.length, 0);
+
+  const applied = await cleanupModels({ paths: f.paths, apiFactory: () => f.api, fetchImpl, apply: true, ...FAST_SYNC });
+  assert.equal(applied.state, 'cleaned');
+  assert.deepEqual(applied.deleted.map(item => item.id), ['10']);
+  assert.deepEqual(applied.remaining, []);
+  assert.deepEqual(f.api.entries.map(item => item.id).sort(), ['11', '12', '13']);
+});
+
+test('model writes are throttled by default between batch operations', async t => {
+  const f = setup(t), sleeps = [];
+  await syncModels({ paths: f.paths, apiFactory: () => f.api, credentialFactory: () => fixtureAK,
+    writeDelayMs: 75, retryBaseMs: 0, retryMaxMs: 0, refreshDelayMs: 0,
+    sleepImpl: async milliseconds => { sleeps.push(milliseconds); } });
+  assert.deepEqual(sleeps, [75]);
+  assert.equal(f.api.entries.length, 2);
+});
+
+test('transient 429 writes back off and retry, while deterministic errors do not', async t => {
+  const f = setup(t);
+  const original = f.api.call.bind(f.api);
+  let attempts = 0, failed = false;
+  f.api.call = async (method, body) => {
+    if (method === 'add_custom_model') {
+      attempts++;
+      if (!failed) { failed = true; throw new Error('trae_api_429'); }
+    }
+    return original(method, body);
+  };
+  const sleeps = [];
+  const result = await syncModels({ paths: f.paths, apiFactory: () => f.api, credentialFactory: () => fixtureAK,
+    writeDelayMs: 0, retryBaseMs: 10, retryMaxMs: 10, refreshDelayMs: 0,
+    sleepImpl: async milliseconds => { sleeps.push(milliseconds); } });
+  assert.equal(result.state, 'synced');
+  assert.equal(attempts, 3);
+  assert.deepEqual(sleeps, [10]);
+  assert.equal(f.api.entries.length, 2);
+
+  const blocked = setup(t);
+  let deterministicAttempts = 0;
+  blocked.api.call = async method => {
+    if (method === 'add_custom_model') deterministicAttempts++;
+    throw new Error('trae_api_403');
+  };
+  await assert.rejects(syncModels({ paths: blocked.paths, apiFactory: () => blocked.api,
+    credentialFactory: () => fixtureAK, ...FAST_SYNC }), /trae_api_403/);
+  assert.equal(deterministicAttempts, 1);
+});
+
+test('an add with uncertain readback stays pending instead of retrying into a duplicate', async t => {
+  const f = setup(t);
+  const originalCall = f.api.call.bind(f.api), originalList = f.api.list.bind(f.api);
+  let mutated = false, listFailed = false;
+  f.api.call = async (method, body) => {
+    if (method === 'add_custom_model' && !mutated) {
+      mutated = true;
+      await originalCall(method, body);
+      throw new Error('trae_api_503');
+    }
+    return originalCall(method, body);
+  };
+  f.api.list = async () => {
+    if (mutated && !listFailed) { listFailed = true; throw new Error('offline'); }
+    return originalList();
+  };
+  await assert.rejects(f.sync(), /trae_api_503/);
+  assert.equal(f.api.entries.length, 1);
+  assert.equal(f.state().pending.kind, 'add');
+  await f.sync();
+  assert.equal(f.api.entries.length, 2);
+  assert.equal(f.state().pending, null);
 });

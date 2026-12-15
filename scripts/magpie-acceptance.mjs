@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LOCAL_TOKEN } from '../bridge.mjs';
+import { fetchTraeUsage } from '../usage.mjs';
 
 const exec = promisify(execFile);
 const repo = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -176,6 +177,26 @@ try {
     return !!row && row.in > 0 && row.out > 0;
   }, 'stream usage in real Magpie');
   pass('Real Magpie records token usage for a streamed Trae request');
+  for (let start = 0; start < 501; start += 20) {
+    const replies = await Promise.all(Array.from({ length: Math.min(20, 501 - start) }, () =>
+      send(false, 'fixture/first', { 'x-magpie-session': 'usage-pagination' })));
+    for (const reply of replies) {
+      assert.equal(reply.status, 200);
+      await reply.text();
+    }
+  }
+  await until(() => {
+    if (!fs.existsSync(ledger)) return false;
+    return fs.readFileSync(ledger, 'utf8').split('\n').filter(line =>
+      line.includes('"usage-pagination"')).length >= 501;
+  }, '501 isolated Trae usage rows');
+  const paged = await fetchTraeUsage({ file: control, period: 'all' });
+  assert.ok(paged.total >= 506);
+  assert.equal(paged.returned, paged.total);
+  assert.equal(paged.complete, true);
+  assert.ok(paged.pages >= 2);
+  assert.equal(paged.zeroTokens, 0);
+  pass('Real Magpie returns more than 500 Trae usage rows through complete pagination');
   assert.equal(fs.readFileSync(control, 'utf8'), unchanged);
   pass('Client-side model selection and streaming work without changing Magpie configuration');
   await run(['provider', 'models', 'fixture', 'first', 'third']);

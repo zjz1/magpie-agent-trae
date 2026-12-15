@@ -1,9 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.5.3
 
-- Clarify GitHub installation without a fixed tag and document `magpie plugin autoupdate`.
-- Add upgrade instructions for users still pinned to `v0.5.0`.
+- Read Magpie Trae usage with a `limit=1` total probe followed by pages of at most 500 rows, so accounts with more than one page are no longer silently truncated.
+- Add `--all` for complete reads up to a hard safety cap and make `--check` fail on incomplete samples, zero-token rows or empty periods.
+- Separate configuration fingerprints from credential digests. A plugin credential re-encoded with a fresh nonce is accepted, while a genuinely user-edited key or model configuration remains preserved and reported.
+- Prevent a same-name loopback entry from creating another `· Magpie` model, and add `magpie-trae cleanup [--apply]` for dead, unmanaged local leftovers. Preview is the default.
+- Throttle batch model writes and retry limited 429, 5xx and timeout failures. An add whose result cannot be verified stays pending rather than retrying into a duplicate.
+- Clarify GitHub installation without a fixed tag, document `magpie plugin autoupdate`, and add upgrade instructions for users still pinned to `v0.5.0`.
+- Remove stale 0.5.1 asset and tag examples from the installation documentation and document pagination, cleanup and sync behavior.
 
 ## 0.5.2
 

@@ -69,6 +69,20 @@ if (body.stream) {
 
 0.5.0 解决了「概览有 token、会话页没有 Trae」中的 token 部分；0.5.1 继续补上会话键。根因是 Trae 不发送 `X-Magpie-Session` 等会话头，usage 行因此没有 `session`。桥接现在会优先使用显式头或请求体中的会话 ID，否则用加盐的用户消息哈希和本地续接状态匹配或创建 `trae-...` 会话。详细设计和边界见 [`session-attribution.md`](session-attribution.md)。
 
+## 0.5.3 分页与检查
+
+Magpie 的用量接口每页最多返回 500 条明细。0.5.2 及以前的 `usage` 命令直接请求 `limit=1000`，可能只拿到被截断的结果；如果零 token 行落在未读取部分，`--check` 也可能错误通过。
+
+0.5.3 改为：
+
+1. 先用 `limit=1` 读取当前期间的 `total`；
+2. 再按 `limit <= 500` 和递增的 `offset` 读取明细；
+3. 在结果中返回 `total`、`returned`、`complete`、`sampled` 和 `zeroTokens`；
+4. 默认最多读取 5,000 条，显式 `--all` 最多读取 100,000 条；
+5. 达到安全上限、接口提前结束或读取期间 `total` 变化时，将结果标记为不完整，并让 `--check` 返回退出码 2。
+
+分页只调用本机 Magpie 网关，网关密钥仍不会发送到远程地址。历史 `usage.jsonl` 不会被改写。
+
 ## 验证
 
 ### 单元测试
@@ -81,6 +95,8 @@ if (body.stream) {
 - SSE 字节完全不变。
 - `/health` 统计 prompt、completion、cache read 等 token。
 - CLI 用量汇总和本地网关校验。
+- 总数探测、超过 500 条的多页读取、安全上限、空结果、零 token 和 HTTP 错误。
+- `--check` 对不完整样本返回退出码 2，使用 `--all` 完整读取后返回 0。
 
 ### 真实 Magpie 验收
 

@@ -5,10 +5,14 @@ import { randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { TraeAPI, readSession, ORIGIN } from './trae-api.mjs';
-import { encodeCredential, localCredential, readNativeCredentialProfile,
+import { decodeCredential, encodeCredential, localCredential, readNativeCredentialProfile,
   verifyCredentialProfileAgainstCatalog } from './trae-local-token.mjs';
+import { LOCAL_TOKEN } from './bridge.mjs';
 
 const CREDENTIAL_FORMAT = 2; // Both AK and empty SK use native envelopes.
+const MANAGED_SUFFIX = ' · Magpie';
+const MANAGED_NAME_LENGTH = 64;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
 export function syncPaths(home = os.homedir()) {
   const directory = path.join(home, '.config/magpie-trae');
@@ -50,18 +54,77 @@ export function modelRequest(model, endpoint, ak) {
   if (model.context > 0) params.prompt_max_tokens = model.context;
   if (model.output > 0) params.max_tokens = model.output;
   if (levels.length) params.reasoning_param = { parameter: 'reasoning_effort', values: ['default', ...levels] };
+  const baseName = String(model.name || model.id || '').slice(0, MANAGED_NAME_LENGTH - MANAGED_SUFFIX.length);
   return { ak, provider: 'custom_openai_compatible', model_name: model.id,
     is_custom: true, auth_type: 0, region: '', sk: '', base_url: endpoint, custom_model_type: '',
     config_detail: { multimodal: !!model.images, model_hyper_params: params, max_turn: 500 },
-    display_name: `${model.name || model.id} · Magpie`.slice(0, 64) };
+    display_name: `${baseName}${MANAGED_SUFFIX}` };
 }
 
-function legacyFingerprint(entry) {
+function configurationFingerprint(entry) {
   return JSON.stringify({ model: entry.model, name: entry.name, baseURL: entry.baseURL, status: entry.status, detail: entry.detail });
 }
+function credentialDigest(ak) {
+  return createHash('sha256').update(String(ak || '')).digest('hex');
+}
+function serializeFingerprint(configuration, credential) {
+  return JSON.stringify({ configuration, credential });
+}
 function fingerprint(entry) {
-  return JSON.stringify({ configuration: legacyFingerprint(entry),
-    credential: createHash('sha256').update(String(entry.ak || '')).digest('hex') });
+  return serializeFingerprint(configurationFingerprint(entry), credentialDigest(entry.ak));
+}
+function parseCombinedFingerprint(value) {
+  if (typeof value !== 'string') return null;
+  let parsed;
+  try { parsed = JSON.parse(value); } catch { return null; }
+  if (!parsed || typeof parsed.configuration !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(parsed.credential || '')) return null;
+  return { configuration: parsed.configuration, credential: parsed.credential };
+}
+function readManagedSnapshot(managed) {
+  let configuration = typeof managed.lastConfig === 'string' ? managed.lastConfig : null;
+  let credential = /^[a-f0-9]{64}$/.test(managed.lastCredential || '') ? managed.lastCredential : null;
+  if (!configuration || !credential) {
+    const combined = parseCombinedFingerprint(managed.last);
+    if (combined) {
+      configuration ||= combined.configuration;
+      credential ||= combined.credential;
+    } else if (!configuration && typeof managed.last === 'string' && managed.last) {
+      configuration = managed.last;
+    }
+  }
+  return { configuration, credential };
+}
+function hydrateManagedSnapshot(managed, entry) {
+  const snapshot = readManagedSnapshot(managed);
+  snapshot.configuration ||= configurationFingerprint(entry);
+  snapshot.credential ||= credentialDigest(entry.ak);
+  managed.lastConfig = snapshot.configuration;
+  managed.lastCredential = snapshot.credential;
+  managed.last = serializeFingerprint(snapshot.configuration, snapshot.credential);
+}
+function setManagedSnapshot(managed, entry) {
+  managed.lastConfig = configurationFingerprint(entry);
+  managed.lastCredential = credentialDigest(entry.ak);
+  managed.last = serializeFingerprint(managed.lastConfig, managed.lastCredential);
+}
+function isPluginCredential(entry, { expectedAk, profile } = {}) {
+  if (expectedAk && entry.ak === expectedAk) return true;
+  if (!profile) return false;
+  try { return decodeCredential(entry.ak, profile) === LOCAL_TOKEN; }
+  catch { return false; }
+}
+function managedEntryEdited(managed, entry, context = {}) {
+  const snapshot = readManagedSnapshot(managed);
+  if (snapshot.configuration && snapshot.configuration !== configurationFingerprint(entry)) return true;
+  if (!snapshot.credential) return false;
+  if (credentialDigest(entry.ak) === snapshot.credential) return false;
+  return !isPluginCredential(entry, context);
+}
+function matchesPendingBefore(entry, before, context = {}) {
+  if (configurationFingerprint(entry) !== configurationFingerprint(before)) return false;
+  if (entry.ak === before.ak) return true;
+  return isPluginCredential(entry, context);
 }
 function matching(entry, request) {
   return entry.model === request.model_name && entry.provider === request.provider && entry.baseURL === request.base_url;
@@ -93,9 +156,64 @@ export function desiredRevision(control) {
   return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
 }
 
+function publicErrorCode(error, fallback = 'trae_sync_failed') {
+  return /^[a-z_0-9]+$/.test(error?.message || '') ? error.message : fallback;
+}
+
+function isTransientWriteError(error) {
+  const code = String(error?.code || '').toUpperCase();
+  if (['ABORT_ERR', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN',
+    'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT'].includes(code)) return true;
+  const message = String(error?.message || '');
+  const status = /^trae_(?:api|response)_(\d{3})$/.exec(message);
+  if (status) {
+    const value = Number(status[1]);
+    return value === 408 || value === 425 || value === 429 || (value >= 500 && value <= 599);
+  }
+  return /timeout|timed out|socket hang up|fetch failed/i.test(message);
+}
+
+function createWriteScheduler({ api, writeDelayMs = 250, retryBaseMs = 250, retryMaxMs = 2000,
+  maxWriteAttempts = 3, sleepImpl = delay }) {
+  for (const [name, value] of Object.entries({ writeDelayMs, retryBaseMs, retryMaxMs })) {
+    if (!Number.isFinite(value) || value < 0) throw new Error(`Invalid ${name}.`);
+  }
+  if (!Number.isInteger(maxWriteAttempts) || maxWriteAttempts < 1) throw new Error('Invalid maxWriteAttempts.');
+  let writes = 0;
+  const wait = async milliseconds => { if (milliseconds > 0) await sleepImpl(milliseconds); };
+  return {
+    async call(method, body, reconcile) {
+      for (let attempt = 1; attempt <= maxWriteAttempts; attempt++) {
+        await wait(writes > 0 ? writeDelayMs : 0);
+        writes++;
+        try { return await api.call(method, body); }
+        catch (error) {
+          if (!isTransientWriteError(error) || attempt === maxWriteAttempts) throw error;
+          let retry = method !== 'add_custom_model';
+          if (reconcile) {
+            try {
+              if (await reconcile()) return { code: 0, recovered: true };
+              retry = true;
+            } catch {
+              // Adding is not idempotent. If the catalog cannot be read back,
+              // keep the pending journal for the next reconciliation.
+              if (method === 'add_custom_model') throw error;
+            }
+          }
+          if (!retry) throw error;
+          await wait(Math.min(retryMaxMs, retryBaseMs * (2 ** (attempt - 1))));
+        }
+      }
+      throw new Error('trae_write_retry_exhausted');
+    },
+  };
+}
+
 // Only this plugin's endpoint and IDs are managed. The vendor remains the
 // source of truth; nothing is injected into Trae's SQLite cache.
-export async function syncModels({ paths = syncPaths(), app, apiFactory, credentialFactory, profileFactory, port = 3498 } = {}) {
+export async function syncModels({ paths = syncPaths(), app, apiFactory, credentialFactory, profileFactory, port = 3498,
+  writeDelayMs = 250, retryBaseMs = 250, retryMaxMs = 2000, maxWriteAttempts = 3, refreshDelayMs = 200,
+  sleepImpl = delay } = {}) {
   const unlock = lock(paths.lock);
   try {
     const control = read(paths.control, null);
@@ -111,6 +229,7 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
     });
     credentialFactory ||= file => localCredential(file, { profile: getProfile() });
     const api = await apiFactory();
+    const writeScheduler = createWriteScheduler({ api, writeDelayMs, retryBaseMs, retryMaxMs, maxWriteAttempts, sleepImpl });
     if (state && state.account !== api.session.account) throw new Error('trae_account_changed');
     const origin = api.session.origin || ORIGIN;
     const tenant = api.session.tenant || '';
@@ -141,7 +260,7 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
     if (!state.pending) {
       for (const managed of Object.values(state.entries)) {
         const entry = remote.find(e => e.id === managed.id);
-        if (entry && managed.last === legacyFingerprint(entry)) managed.last = fingerprint(entry);
+        if (entry) hydrateManagedSnapshot(managed, entry);
       }
       state.version = 2;
     }
@@ -157,12 +276,13 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
       for (let attempt = 0; attempt < 6; attempt++) {
         remote = await api.list();
         if (verified(remote)) return;
-        if (attempt < 5) await delay(200);
+        if (attempt < 5) await sleepImpl(refreshDelayMs);
       }
     };
+    const modelRemoved = async id => !(await api.list()).some(e => e.id === id);
     const remove = async (model, entry) => {
       state.pending = { kind: 'delete', model, before: entry }; save();
-      await api.call('update_custom_model', { action: 'delete', id: Number(entry.id) });
+      await writeScheduler.call('update_custom_model', { action: 'delete', id: Number(entry.id) }, () => modelRemoved(entry.id));
       await refresh(list => !list.some(e => e.id === entry.id));
       if (remote.some(e => e.id === entry.id)) throw new Error('trae_model_delete_unverified');
       delete state.entries[model]; state.pending = null; save();
@@ -173,7 +293,11 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
       const pending = state.pending;
       const found = remote.filter(e => matching(e, pending.request) && e.name === pending.request.display_name);
       if (found.length > 1) throw new Error('ambiguous_managed_model');
-      if (found.length) state.entries[pending.model] = { id: found[0].id, created: true, last: fingerprint(found[0]), credentialFormat: pending.credentialFormat };
+      if (found.length) {
+        const managed = { id: found[0].id, created: true, credentialFormat: pending.credentialFormat };
+        setManagedSnapshot(managed, found[0]);
+        state.entries[pending.model] = managed;
+      }
       state.pending = null; save();
     }
     if (state.pending?.kind === 'update') {
@@ -184,14 +308,20 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
       const expectedAK = expected.ak ?? pending.before.ak;
       const target = { ...expected, ak: expectedAK };
       const applied = desiredMatches(entry, target, expected.status);
-      if (!applied && fingerprint(entry) !== fingerprint(pending.before)) throw new Error('trae_pending_model_edited');
+      if (!applied && !matchesPendingBefore(entry, pending.before, { expectedAk: target.ak, profile })) {
+        throw new Error('trae_pending_model_edited');
+      }
       // SK is not returned by the catalog. Replay a lost format-repair response
       // even when the visible metadata already matches; the write is idempotent.
-      if (!applied || pending.credentialFormat === CREDENTIAL_FORMAT) { await api.call('update_custom_model', expected); await refresh(list => list.some(e => e.id === entry.id && desiredMatches(e, target, expected.status))); }
+      if (!applied || pending.credentialFormat === CREDENTIAL_FORMAT) {
+        await writeScheduler.call('update_custom_model', expected, async () =>
+          (await api.list()).some(e => e.id === entry.id && desiredMatches(e, target, expected.status)));
+        await refresh(list => list.some(e => e.id === entry.id && desiredMatches(e, target, expected.status)));
+      }
       const current = remote.find(e => e.id === entry.id);
       if (!current || !desiredMatches(current, target, expected.status)) throw new Error('trae_model_update_unverified');
       if (state.entries[pending.model]) {
-        state.entries[pending.model].last = fingerprint(current);
+        setManagedSnapshot(state.entries[pending.model], current);
         if (pending.credentialFormat) state.entries[pending.model].credentialFormat = pending.credentialFormat;
       }
       if (pending.release) delete state.entries[pending.model];
@@ -201,7 +331,7 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
       const pending = state.pending;
       const entry = remote.find(e => e.id === pending.before.id);
       if (entry) {
-        if (fingerprint(entry) !== fingerprint(pending.before)) throw new Error('trae_pending_model_edited');
+        if (!matchesPendingBefore(entry, pending.before, { profile })) throw new Error('trae_pending_model_edited');
         await remove(pending.model, entry);
       } else {
         delete state.entries[pending.model]; state.pending = null; save();
@@ -218,26 +348,40 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
         if (entry) {
           // This includes the local entries made during development; all are
           // journaled before adopting so disconnect puts them back exactly.
-          managed = { id: entry.id, created: false, before: entry, last: fingerprint(entry) };
+          managed = { id: entry.id, created: false, before: entry };
+          setManagedSnapshot(managed, entry);
           state.entries[request.model_name] = managed; save();
         } else {
+          const duplicate = remote.find(e => e.name === request.display_name && isLoopbackURL(e.baseURL) &&
+            !Object.values(state.entries).some(item => String(item.id) === String(e.id)));
+          if (duplicate) {
+            warnings.push({ model: request.model_name, code: 'duplicate_display_name' });
+            continue;
+          }
           state.pending = { kind: 'add', model: request.model_name, request, credentialFormat: CREDENTIAL_FORMAT }; save();
-          await api.call('add_custom_model', request); await refresh(list => list.some(e => matching(e, request) && e.name === request.display_name));
+          await writeScheduler.call('add_custom_model', request, async () =>
+            (await api.list()).some(e => matching(e, request) && e.name === request.display_name));
+          await refresh(list => list.some(e => matching(e, request) && e.name === request.display_name));
           entry = remote.find(e => matching(e, request) && e.name === request.display_name);
           if (!entry) throw new Error('trae_model_create_unverified');
-          managed = { id: entry.id, created: true, last: fingerprint(entry), credentialFormat: CREDENTIAL_FORMAT };
+          managed = { id: entry.id, created: true, credentialFormat: CREDENTIAL_FORMAT };
+          setManagedSnapshot(managed, entry);
           state.entries[request.model_name] = managed; state.pending = null; save();
         }
       }
       if (!entry) { warnings.push({ model: request.model_name, code: 'managed_model_removed_in_trae' }); continue; }
-      if (managed.last && managed.last !== fingerprint(entry)) { warnings.push({ model: request.model_name, code: 'model_edited_in_trae' }); continue; }
+      if (managedEntryEdited(managed, entry, { request, profile })) {
+        warnings.push({ model: request.model_name, code: 'model_edited_in_trae' }); continue;
+      }
       if (!desiredMatches(entry, request) || managed.credentialFormat !== CREDENTIAL_FORMAT) {
         const body = updateBody(entry, request);
         state.pending = { kind: 'update', model: request.model_name, before: entry, body, credentialFormat: CREDENTIAL_FORMAT }; save();
-        await api.call('update_custom_model', body); await refresh(list => list.some(e => e.id === managed.id && desiredMatches(e, request)));
+        await writeScheduler.call('update_custom_model', body, async () =>
+          (await api.list()).some(e => e.id === managed.id && desiredMatches(e, request)));
+        await refresh(list => list.some(e => e.id === managed.id && desiredMatches(e, request)));
         entry = remote.find(e => e.id === managed.id);
         if (!entry || !desiredMatches(entry, request)) throw new Error('trae_model_update_unverified');
-        managed.last = fingerprint(entry); managed.credentialFormat = CREDENTIAL_FORMAT; state.pending = null; save();
+        setManagedSnapshot(managed, entry); managed.credentialFormat = CREDENTIAL_FORMAT; state.pending = null; save();
       }
     }
 
@@ -247,13 +391,17 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
       if (active.has(model)) continue;
       const entry = remote.find(e => e.id === managed.id);
       if (!entry) { delete state.entries[model]; save(); continue; }
-      if (managed.last && managed.last !== fingerprint(entry)) { warnings.push({ model, code: 'model_edited_in_trae' }); continue; }
+      if (managedEntryEdited(managed, entry, { profile })) {
+        warnings.push({ model, code: 'model_edited_in_trae' }); continue;
+      }
       if (managed.created) { await remove(model, entry); continue; }
       const request = originalRequest(managed.before), status = managed.before.status;
       if (!desiredMatches(entry, request, status)) {
         const body = updateBody(entry, request, status);
         state.pending = { kind: 'update', model, before: entry, body, release: true }; save();
-        await api.call('update_custom_model', body); await refresh(list => list.some(e => e.id === managed.id && desiredMatches(e, request, status)));
+        await writeScheduler.call('update_custom_model', body, async () =>
+          (await api.list()).some(e => e.id === managed.id && desiredMatches(e, request, status)));
+        await refresh(list => list.some(e => e.id === managed.id && desiredMatches(e, request, status)));
         const after = remote.find(e => e.id === managed.id);
         if (!after || !desiredMatches(after, request, status)) throw new Error('trae_model_restore_unverified');
       }
@@ -266,6 +414,142 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
     write(paths.status, result);
     return result;
   } finally { unlock(); }
+}
+
+export function isLoopbackURL(value) {
+  if (typeof value !== 'string') return false;
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) && LOOPBACK_HOSTS.has(url.hostname.toLowerCase());
+  } catch { return false; }
+}
+
+function isManagedDisplayName(name) {
+  return typeof name === 'string' && name.endsWith(MANAGED_SUFFIX);
+}
+
+function healthURLFor(baseURL) {
+  const url = new URL(baseURL);
+  url.pathname = '/health';
+  url.search = '';
+  url.hash = '';
+  return url;
+}
+
+async function localBridgeAnswers(baseURL, fetchImpl) {
+  try {
+    const response = await fetchImpl(healthURLFor(baseURL), { redirect: 'error', signal: AbortSignal.timeout(2000) });
+    if (!response.ok) return false;
+    const value = await response.json();
+    return value?.name === 'magpie-trae';
+  } catch { return false; }
+}
+
+function cleanupView(entry) {
+  return { id: String(entry.id), model: String(entry.model || ''), name: String(entry.name || ''),
+    baseURL: String(entry.baseURL || '') };
+}
+
+function journalReferences(state) {
+  const ids = new Set(), models = new Set();
+  for (const [model, managed] of Object.entries(state?.entries || {})) {
+    if (managed?.id != null) ids.add(String(managed.id));
+    models.add(String(model));
+  }
+  const pending = state?.pending;
+  if (pending) {
+    for (const id of [pending.before?.id, pending.body?.id]) if (id != null) ids.add(String(id));
+    for (const model of [pending.model, pending.before?.model, pending.body?.model_name, pending.request?.model_name]) {
+      if (model != null) models.add(String(model));
+    }
+  }
+  return { ids, models };
+}
+
+async function waitForCatalog({ api, predicate, attempts = 6, delayMs = 200, sleepImpl = delay }) {
+  let remote = [];
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    remote = await api.list();
+    if (predicate(remote)) return remote;
+    if (attempt < attempts - 1) await sleepImpl(delayMs);
+  }
+  return remote;
+}
+
+export async function cleanupModels({ paths = syncPaths(), app, apiFactory, apply = false, fetchImpl = fetch,
+  writeDelayMs = 250, retryBaseMs = 250, retryMaxMs = 2000, maxWriteAttempts = 3, refreshDelayMs = 200,
+  sleepImpl = delay } = {}) {
+  const control = read(paths.control, null);
+  const state = read(paths.state, { version: 2, account: null, entries: {}, pending: null });
+  if (!state || typeof state !== 'object' || !state.entries || typeof state.entries !== 'object') {
+    throw new Error('sync_state_invalid');
+  }
+  const api = await (apiFactory ? apiFactory() : new TraeAPI(readSession({ app })));
+  const remote = await api.list();
+  const references = journalReferences(state);
+  const selected = new Set((Array.isArray(control?.models) ? control.models : [])
+    .map(model => String(model?.id || '')).filter(Boolean));
+  const probes = new Map();
+  const bridgeAnswers = baseURL => {
+    const origin = new URL(baseURL).origin;
+    if (!probes.has(origin)) probes.set(origin, localBridgeAnswers(baseURL, fetchImpl));
+    return probes.get(origin);
+  };
+  const candidates = [], kept = [];
+  for (const entry of remote) {
+    if (!isManagedDisplayName(entry.name) || !isLoopbackURL(entry.baseURL)) continue;
+    const view = cleanupView(entry);
+    if (references.ids.has(String(entry.id)) || references.models.has(String(entry.model))) {
+      kept.push({ ...view, reason: 'managed' }); continue;
+    }
+    if (selected.has(String(entry.model))) {
+      kept.push({ ...view, reason: 'selected' }); continue;
+    }
+    if (await bridgeAnswers(entry.baseURL)) {
+      kept.push({ ...view, reason: 'active_bridge' }); continue;
+    }
+    candidates.push(view);
+  }
+  const base = { inspected: remote.length, candidates, kept };
+  if (!apply) return { state: 'preview', ...base, deleted: [], attempted: [], remaining: [] };
+  if (!candidates.length) return { state: 'clean', ...base, deleted: [], attempted: [], remaining: [] };
+
+  const writeScheduler = createWriteScheduler({ api, writeDelayMs, retryBaseMs, retryMaxMs, maxWriteAttempts, sleepImpl });
+  const attempted = [], deleted = [];
+  let failed = null;
+  for (const candidate of candidates) {
+    attempted.push(candidate);
+    const id = Number(candidate.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      failed = { id: candidate.id, code: 'trae_cleanup_invalid_id' };
+      break;
+    }
+    try {
+      await writeScheduler.call('update_custom_model', { action: 'delete', id }, async () =>
+        !(await api.list()).some(entry => String(entry.id) === String(candidate.id)));
+      deleted.push(candidate);
+    } catch (error) {
+      failed = { id: candidate.id, code: publicErrorCode(error, 'trae_cleanup_failed') };
+      break;
+    }
+  }
+
+  let after;
+  try {
+    const attemptedIDs = new Set(attempted.map(candidate => String(candidate.id)));
+    after = await waitForCatalog({ api, attempts: 6, delayMs: refreshDelayMs, sleepImpl,
+      predicate: list => [...attemptedIDs].every(id => !list.some(entry => String(entry.id) === id)) });
+  } catch {
+    return { state: 'partial', code: 'trae_cleanup_readback_failed', ...base, deleted, attempted, remaining: attempted,
+      ...(failed ? { failed } : {}) };
+  }
+  const remaining = attempted.filter(candidate => after.some(entry => String(entry.id) === String(candidate.id)));
+  const verifiedDeleted = attempted.filter(candidate => !remaining.some(entry => entry.id === candidate.id));
+  if (failed || remaining.length) {
+    return { state: 'partial', code: failed?.code || 'trae_cleanup_unverified', ...base, deleted: verifiedDeleted,
+      attempted, remaining, ...(failed ? { failed } : {}) };
+  }
+  return { state: 'cleaned', ...base, deleted: verifiedDeleted, attempted, remaining: [] };
 }
 
 export function startModelSync(options = {}) {
