@@ -5,7 +5,8 @@ import { randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { TraeAPI, readSession, ORIGIN } from './trae-api.mjs';
-import { encodeCredential, localCredential, readNativeCredentialProfile } from './trae-local-token.mjs';
+import { encodeCredential, localCredential, readNativeCredentialProfile,
+  verifyCredentialProfileAgainstCatalog } from './trae-local-token.mjs';
 
 const CREDENTIAL_FORMAT = 2; // Both AK and empty SK use native envelopes.
 
@@ -82,20 +83,33 @@ function originalRequest(entry) {
     custom_model_type: entry.config.custom_model_type || '', config_detail: entry.detail, display_name: entry.name };
 }
 
+export function desiredRevision(control) {
+  const models = Array.isArray(control?.models) ? control.models : [];
+  const normalized = models.map(model => ({
+    id: String(model?.id || ''), name: String(model?.name || model?.id || ''),
+    context: Number(model?.context) || 0, output: Number(model?.output) || 0,
+    images: !!model?.images, efforts: [...new Set(model?.efforts || [])].filter(effort => typeof effort === 'string').sort(),
+  })).sort((left, right) => left.id.localeCompare(right.id));
+  return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+}
+
 // Only this plugin's endpoint and IDs are managed. The vendor remains the
 // source of truth; nothing is injected into Trae's SQLite cache.
-export async function syncModels({ paths = syncPaths(), app,
-  apiFactory = () => new TraeAPI(readSession({ app }), {
-    encodeEmptySecret: () => encodeCredential('', readNativeCredentialProfile({ app })),
-  }),
-  credentialFactory = file => localCredential(file, { profile: readNativeCredentialProfile({ app }) }),
-  port = 3498 } = {}) {
+export async function syncModels({ paths = syncPaths(), app, apiFactory, credentialFactory, profileFactory, port = 3498 } = {}) {
   const unlock = lock(paths.lock);
   try {
     const control = read(paths.control, null);
     const connected = control?.version === 2 && typeof control.gatewayKey === 'string' && !!control.gatewayKey && Array.isArray(control.models);
     let state = read(paths.state, null);
     if (!connected && !state) return { state: 'disconnected', models: 0 };
+    const injected = !!(apiFactory || credentialFactory);
+    let profile = profileFactory ? profileFactory() : null;
+    const getProfile = () => profile ||= readNativeCredentialProfile({ app });
+    if (connected && !profile && app && !injected) profile = getProfile();
+    apiFactory ||= () => new TraeAPI(readSession({ app }), {
+      encodeEmptySecret: () => encodeCredential('', getProfile()),
+    });
+    credentialFactory ||= file => localCredential(file, { profile: getProfile() });
     const api = await apiFactory();
     if (state && state.account !== api.session.account) throw new Error('trae_account_changed');
     const origin = api.session.origin || ORIGIN;
@@ -112,6 +126,7 @@ export async function syncModels({ paths = syncPaths(), app,
       }
     }
     let remote = await api.list();
+    if (connected && profile && !profile.verified) verifyCredentialProfileAgainstCatalog(profile, remote);
     state ||= { version: 2, account: api.session.account, entries: {}, pending: null };
     if (unrecordedOrigin && originChanged) {
       // Main-era journals assumed the default origin. Do not replay pending work across origins.
@@ -246,7 +261,8 @@ export async function syncModels({ paths = syncPaths(), app,
     }
     // Keep the catalog revision available in bridge status without exposing credentials.
     const revision = createHash('sha256').update(JSON.stringify(remote.map(e => [e.id, fingerprint(e)]).sort())).digest('hex');
-    const result = { state: connected ? 'synced' : 'disconnected', models: desired.length, warnings, revision, updatedAt: new Date().toISOString() };
+    const result = { state: connected ? 'synced' : 'disconnected', models: desired.length, warnings, revision,
+      desiredRevision: desiredRevision(control), ...(profile?.trust ? { trust: profile.trust } : {}), updatedAt: new Date().toISOString() };
     write(paths.status, result);
     return result;
   } finally { unlock(); }
@@ -254,24 +270,51 @@ export async function syncModels({ paths = syncPaths(), app,
 
 export function startModelSync(options = {}) {
   let busy = null, stopped = false, last = '', previous = '', checked = 0;
+  let watcher, debounce;
+  const paths = options.paths || syncPaths();
+  const native = options.nativeSync !== false;
+  const readControl = () => {
+    try { const content = fs.readFileSync(paths.control, 'utf8'); return { content, control: JSON.parse(content) }; }
+    catch { return { content: '', control: null }; }
+  };
   // The background sync reduces every error to a short code for the status
   // file. The real reason is logged here too, or a path-bearing failure such
   // as ENOENT would read as nothing but trae_sync_failed.
   const tick = () => {
-    if (stopped || busy) return busy;
-    const paths = options.paths || syncPaths();
-    let content;
-    try { content = fs.readFileSync(paths.control, 'utf8'); } catch { content = ''; }
+    if (stopped) return;
+    if (busy) return busy.then(() => stopped ? undefined : tick());
+    const { content, control } = readControl();
     if (content === previous && Date.now() - checked < 60000) return;
     checked = Date.now();
-    busy = syncModels(options).then(() => { last = ''; previous = content; }).catch(e => {
+    const work = native ? syncModels({ ...options, paths }) : Promise.resolve({
+      state: 'manual', models: Array.isArray(control?.models) ? control.models.length : 0,
+      desiredRevision: desiredRevision(control), version: options.client?.version || null,
+      code: options.client?.version ? 'trae_version_unsupported' : 'trae_installation_unavailable',
+      updatedAt: new Date().toISOString(),
+    }).then(result => { write(paths.status, result); return result; });
+    busy = work.then(() => { last = ''; previous = content; }).catch(e => {
       if (e.message === 'sync_busy') return;
       const code = /^[a-z_0-9]+$/.test(e.message) ? e.message : 'trae_sync_failed';
       if (code !== last) { console.error(`Trae model sync: ${code}${code === e.message ? '' : ` (${e.message})`}`); last = code; }
       try { write(paths.status, { state: 'pending', code, updatedAt: new Date().toISOString() }); } catch { /* Leave recoverable state alone. */ }
-    }).finally(() => { busy = null; });
+    }).finally(() => {
+      busy = null;
+    });
+    return busy;
   };
-  const ready = tick();
+  try {
+    watcher = fs.watch(path.dirname(paths.control), { persistent: false }, (_event, filename) => {
+      if (filename && filename.toString() !== path.basename(paths.control)) return;
+      clearTimeout(debounce);
+      debounce = setTimeout(tick, 50); debounce.unref?.();
+    });
+    watcher.on('error', () => { watcher?.close(); watcher = null; });
+    watcher.unref?.();
+  } catch { watcher = null; }
+  const ready = tick() || Promise.resolve();
   const timer = setInterval(tick, options.interval ?? 5000); timer.unref?.();
-  return { ready, stop: async () => { stopped = true; clearInterval(timer); await busy; } };
+  return { ready, tick, stop: async () => {
+    stopped = true; clearInterval(timer); clearTimeout(debounce);
+    watcher?.close(); await busy;
+  } };
 }

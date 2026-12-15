@@ -16,7 +16,7 @@ test('selects native integration for verified Windows versions at any absolute p
     fs.writeFileSync(path.join(directory, 'product.json'), JSON.stringify({ appVersion }));
   };
   const win = { platform: 'win32', env: { LOCALAPPDATA: root }, queryRegistry: () => '' };
-  for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25']) {
+  for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28', '3.4.33', '3.4.36']) {
     setVersion(app, version);
     assert.deepEqual(installation(win), { platform: 'win32', app, version, mode: 'native' });
   }
@@ -73,6 +73,10 @@ test('macOS selects native integration for a verified 3.4.20 install and manual 
   const native = { platform: 'darwin', app, version: '3.4.20', mode: 'native' };
   assert.deepEqual(installation(mac), native);
   assert.deepEqual(installation({ ...mac, env: { TRAE_APP: app } }), native);
+  for (const version of ['3.4.28', '3.4.32']) {
+    setVersion(app, version);
+    assert.deepEqual(installation(mac), { ...native, version });
+  }
 
   for (const name of ['TRAE_APP', 'TRAE_CN_APP_ROOT']) {
     const value = process.env[name];

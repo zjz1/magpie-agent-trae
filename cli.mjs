@@ -3,6 +3,10 @@ import { createBridge, DEFAULT_PORT, LOCAL_TOKEN } from './bridge.mjs';
 import { restoreLegacyClientRefresh } from './legacy-client-refresh.mjs';
 import { installation } from './installation.mjs';
 import { fetchTraeUsage, formatUsageSummary } from './usage.mjs';
+import os from 'node:os';
+import path from 'node:path';
+import { createSessionResolver } from './session.mjs';
+import { syncModels } from './sync.mjs';
 
 const command = process.argv[2] || 'status';
 const port = Number(process.env.MAGPIE_TRAE_PORT || DEFAULT_PORT);
@@ -20,6 +24,30 @@ if (command === 'setup') {
   await bridge.listen();
   console.log(`Trae bridge listening on 127.0.0.1:${port}`);
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => { await bridge.close(); });
+} else if (command === 'sync') {
+  const client = installation();
+  if (client.mode !== 'native') {
+    console.log(JSON.stringify({ state: 'manual', models: 0,
+      code: client.version ? 'trae_version_unsupported' : 'trae_installation_unavailable',
+      version: client.version ?? null }, null, 2));
+  } else {
+    try {
+      const result = await syncModels({ port, app: client.app });
+      console.log(JSON.stringify(result, null, 2));
+      if (result.state === 'pending') process.exitCode = 2;
+    } catch (error) {
+      const code = /^[a-z_0-9]+$/.test(error.message) ? error.message : 'trae_sync_failed';
+      console.error(JSON.stringify({ state: 'pending', code }, null, 2));
+      process.exitCode = 1;
+    }
+  }
+} else if (command === 'sessions') {
+  const args = process.argv.slice(3);
+  const file = process.env.MAGPIE_TRAE_SESSION_FILE || path.join(os.homedir(), '.config/magpie-trae/session-state.json');
+  const sessions = createSessionResolver({ file, enabled: args[0] === 'explain' });
+  if (args[0] === 'list') console.log(JSON.stringify(sessions.list(), null, 2));
+  else if (args[0] === 'explain' && args[1]) console.log(JSON.stringify(sessions.explain(args[1]), null, 2));
+  else { console.error('Usage: magpie-trae sessions list|sessions explain <session-id>'); process.exitCode = 1; }
 } else if (command === 'status' || command === 'models') {
   try {
     const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) });
@@ -40,4 +68,4 @@ if (command === 'setup') {
     console.error(e.message);
     process.exitCode = 1;
   }
-} else { console.error('Usage: magpie-trae status|models|usage [today|7d|30d|all] [--json] [--check]|setup|serve|restore-client'); process.exitCode = 1; }
+} else { console.error('Usage: magpie-trae status|models|sync|usage [today|7d|30d|all] [--json] [--check]|sessions list|sessions explain <session-id>|setup|serve|restore-client'); process.exitCode = 1; }

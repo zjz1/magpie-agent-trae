@@ -7,6 +7,7 @@ import { createSessionResolver } from '../session.mjs';
 
 const salt = 'fixture-session-salt-0123456789';
 
+
 function chat(...users) {
   return {
     messages: users.flatMap((text, index) => [
@@ -53,6 +54,20 @@ test('does not merge two live conversations that share an opening', () => {
   assert.equal(b3.id, b2.id);
 });
 
+test('does not treat a repeated multi-message request as new history growth', () => {
+  const resolver = createSessionResolver({ salt });
+  const first = resolver.resolve({}, chat('alpha', 'beta'));
+  const second = resolver.resolve({}, chat('alpha', 'beta'));
+  assert.notEqual(second.id, first.id);
+});
+
+test('does not merge a new identical opening after the old session grew', () => {
+  const resolver = createSessionResolver({ salt });
+  const first = resolver.resolve({}, chat('same opening', 'second turn'));
+  const independent = resolver.resolve({}, chat('same opening'));
+  assert.notEqual(independent.id, first.id);
+});
+
 test('reuses a session after old turns disappear from the request', () => {
   const resolver = createSessionResolver({ salt });
   const first = resolver.resolve({}, chat('one', 'two', 'three', 'four'));
@@ -96,7 +111,7 @@ test('uses explicit request-body conversation IDs before local attribution', () 
 test('explicit headers win and invalid headers fall back to attribution', () => {
   const resolver = createSessionResolver({ salt });
   const explicit = resolver.resolve({ 'x-session-id': 'session-1' }, chat('alpha'));
-  assert.deepEqual(explicit, { id: 'session-1', header: 'x-session-id', source: 'header' });
+  assert.deepEqual(explicit, { id: 'session-1', header: 'x-session-id', source: 'header', trusted: true });
   const fallback = resolver.resolve({ 'x-session-id': 'not a session' }, chat('beta'));
   assert.match(fallback.id, /^trae-[a-f0-9]{24}$/);
   assert.equal(fallback.header, null);
@@ -169,4 +184,118 @@ test('can expire idle local sessions when a TTL is configured', () => {
   current = 1200;
   const second = resolver.resolve({}, chat('alpha', 'beta', 'gamma'));
   assert.notEqual(second.id, first.id);
+});
+
+test('keeps a compacted conversation after its opening is replaced', () => {
+  const resolver = createSessionResolver({ salt });
+  const first = resolver.resolve({}, chat('original opening', 'one', 'two', 'three'));
+  resolver.resolve({}, chat('original opening', 'one', 'two', 'three', 'four'));
+  const compacted = resolver.resolve({}, chat('summary opening', 'one', 'two', 'three', 'four', 'five'));
+  assert.equal(compacted.id, first.id);
+  assert.equal(compacted.source, 'continuation');
+});
+
+test('attributes a single-message continuation only when it is unambiguous', () => {
+  const resolver = createSessionResolver({ salt });
+  const first = resolver.resolve({}, chat('opening', 'shared message', 'old detail'));
+  assert.equal(resolver.resolve({}, chat('opening', 'shared message', 'old detail', 'new detail')).id, first.id);
+  const single = resolver.resolve({}, chat('shared message'));
+  assert.equal(single.id, first.id);
+  assert.equal(single.source, 'continuation');
+});
+
+test('does not use time proximity to merge a new independent opening', () => {
+  const resolver = createSessionResolver({ salt });
+  const first = resolver.resolve({}, chat('first opening', 'one', 'two'));
+  const independent = resolver.resolve({}, chat('independent side chat'));
+  assert.notEqual(independent.id, first.id);
+});
+
+test('serializes concurrent resolutions and flushes queued persistence', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-session-serial-test-'));
+  t.after(() => {
+    assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const file = path.join(root, 'session-state.json');
+  const resolver = createSessionResolver({ file, salt, writeDelayMs: 15 });
+  const first = await resolver.resolveAsync({}, chat('alpha', 'beta'));
+  const [left, right] = await Promise.all([
+    resolver.resolveAsync({}, chat('alpha', 'beta', 'gamma')),
+    resolver.resolveAsync({}, chat('alpha', 'beta', 'gamma', 'delta')),
+  ]);
+  assert.equal(left.id, first.id);
+  assert.equal(right.id, first.id);
+  assert.equal(resolver.diagnostics().writes, 0);
+  resolver.flush();
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(saved.version, 2);
+  assert.equal(saved.sessions.length, 1);
+  assert.ok(saved.sessions[0].snapshots.length >= 2);
+  assert.ok(!fs.readFileSync(file, 'utf8').includes('alpha'));
+});
+
+test('migrates v1 to v2 while keeping the original ID', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-session-migrate-test-'));
+  t.after(() => {
+    assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const file = path.join(root, 'session-state.json');
+  const created = createSessionResolver({ file, salt }).resolve({}, chat('alpha', 'beta'));
+  const v1 = JSON.parse(fs.readFileSync(file, 'utf8'));
+  v1.version = 1;
+  delete v1.identities;
+  v1.sessions = v1.sessions.map(({ id, first, recent, seen, calls }) => ({ id, first, recent, seen, calls }));
+  fs.writeFileSync(file, JSON.stringify(v1));
+  const resolver = createSessionResolver({ file, salt });
+  assert.equal(resolver.diagnostics().migrated, true);
+  const continued = resolver.resolve({}, chat('alpha', 'beta', 'gamma'));
+  assert.equal(continued.id, created.id);
+  resolver.flush();
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).version, 2);
+});
+
+test('keeps trusted Trae IDs stable and exposes a safe session listing', () => {
+  const source = { associate: () => ({ id: 'trae-6ab38ef600040674df10fe70', source: 'trae', trusted: true,
+    parentId: 'trae-6b1f8277e34500d2c8d55b9c' }) };
+  const resolver = createSessionResolver({ salt, source });
+  const body = { ...chat('private fixture'), message_id: '6b1f8277e34500d2c8d55b9c' };
+  const first = resolver.resolve({}, body);
+  const second = resolver.resolve({}, body);
+  assert.equal(first.id, 'trae-6ab38ef600040674df10fe70');
+  assert.equal(first.source, 'trae');
+  assert.equal(first.parentSession, undefined);
+  assert.equal(second.id, first.id);
+  assert.equal(resolver.list()[0].parentId, 'trae-6b1f8277e34500d2c8d55b9c');
+  assert.equal(JSON.stringify(resolver.diagnostics()).includes('private fixture'), false);
+});
+
+test('uses a verified real ID consistently instead of renaming existing sessions', () => {
+  const source = { associate: () => ({ id: 'trae-6ab38ef600040674df10fe70', source: 'trae', trusted: true }) };
+  const resolver = createSessionResolver({ salt, source });
+  const associated = resolver.resolve({}, chat('private local history', 'more', 'next'));
+  assert.equal(associated.id, 'trae-6ab38ef600040674df10fe70');
+  assert.equal(associated.source, 'trae');
+});
+
+test('keeps a fingerprint fallback after a trusted real ID was observed', () => {
+  let calls = 0;
+  const source = { associate: () => calls++ === 0
+    ? { id: 'trae-6ab38ef600040674df10fe70', source: 'trae', trusted: true }
+    : null };
+  const resolver = createSessionResolver({ salt, source });
+  const first = resolver.resolve({}, { ...chat('trusted opening', 'second'), message_id: '6b1f8277e34500d2c8d55b9c' });
+  const fallback = resolver.resolve({}, chat('trusted opening', 'second', 'third'));
+  assert.equal(fallback.id, first.id);
+  assert.equal(fallback.source, 'continuation');
+});
+
+test('keeps the initial user message ID stable when new turns arrive', () => {
+  const resolver = createSessionResolver({ salt });
+  const initial = '6b1256c2c98c08db4244b46d';
+  const first = resolver.resolve({}, { ...chat('first'), initial_user_message_id: initial });
+  const second = resolver.resolve({}, { ...chat('summary', 'shared', 'next'), initial_user_message_id: initial });
+  assert.equal(first.id, `trae-${initial}`);
+  assert.equal(second.id, first.id);
 });

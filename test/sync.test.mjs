@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { syncModels, syncPaths, modelRequest } from '../sync.mjs';
+import { syncModels, syncPaths, modelRequest, desiredRevision, startModelSync } from '../sync.mjs';
 import { TraeAPI, readSession } from '../trae-api.mjs';
 import { encodeCredential, decodeCredential } from '../trae-local-token.mjs';
 
@@ -62,6 +62,86 @@ test('one connection provisions all models in Trae, with capability metadata', a
   assert.deepEqual(f.api.entries[0].detail.model_hyper_params.reasoning_param.values, ['default', 'low', 'high']);
   assert.equal(f.api.entries[1].detail.model_hyper_params.thinking_enable, 0);
   assert.equal(f.api.entries[0].detail.model_hyper_params.prompt_max_tokens, 128000);
+});
+
+test('changing the Magpie provider catalog adds new models and removes obsolete ones', async t => {
+  const f = setup(t);
+  await f.sync();
+  const replacement = { id: 'other/moved', name: 'Moved', context: 200000, output: 12000, images: false, efforts: ['high'] };
+  f.write([models[0], replacement]);
+  const result = await f.sync();
+  assert.equal(result.state, 'synced');
+  assert.deepEqual(f.api.entries.map(entry => entry.model).sort(), [models[0].id, replacement.id].sort());
+  assert.equal(f.state().entries[models[1].id], undefined);
+});
+
+test('a candidate credential must decode an existing catalog entry before any write', async t => {
+  const f = setup(t);
+  const candidate = { id: 'candidate-v1', key: Buffer.alloc(32, 0x62), aad: Buffer.from('candidate-aad'),
+    verified: false, trust: 'candidate' };
+  f.api.entries.push({ id: '50', model: 'existing/model', provider: 'custom_openai_compatible',
+    ak: encodeCredential('existing-account-key', candidate), name: 'Existing', baseURL: 'http://127.0.0.1/v1',
+    status: true, detail: {} });
+  const result = await syncModels({ paths: f.paths, apiFactory: () => f.api,
+    credentialFactory: () => fixtureAK, profileFactory: () => candidate });
+  assert.equal(result.state, 'synced');
+  assert.equal(candidate.verified, true);
+  assert.equal(candidate.trust, 'cryptographically_verified');
+});
+
+test('an unverified candidate cannot write when no existing credential proves it', async t => {
+  const f = setup(t);
+  const candidate = { id: 'candidate-v1', key: Buffer.alloc(32, 0x62), aad: Buffer.from('candidate-aad'),
+    verified: false, trust: 'candidate' };
+  await assert.rejects(syncModels({ paths: f.paths, apiFactory: () => f.api,
+    credentialFactory: () => fixtureAK, profileFactory: () => candidate }), /trae_credential_profile_unverified/);
+  assert.equal(f.api.writes.length, 0);
+});
+
+test('a candidate with the wrong key refuses existing credentials before any write', async t => {
+  const f = setup(t);
+  const other = { id: 'other', key: Buffer.alloc(32, 0x63), aad: Buffer.from('other-aad') };
+  const candidate = { id: 'candidate-v1', key: Buffer.alloc(32, 0x62), aad: Buffer.from('candidate-aad'),
+    verified: false, trust: 'candidate' };
+  f.api.entries.push({ id: '50', model: 'existing/model', provider: 'custom_openai_compatible',
+    ak: encodeCredential('existing-account-key', other), name: 'Existing', baseURL: 'http://127.0.0.1/v1',
+    status: true, detail: {} });
+  await assert.rejects(syncModels({ paths: f.paths, apiFactory: () => f.api,
+    credentialFactory: () => fixtureAK, profileFactory: () => candidate }), /trae_credential_key_unverified/);
+  assert.equal(f.api.writes.length, 0);
+});
+
+test('manual sync monitoring replaces stale status and tracks catalog changes', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-sync-monitor-'));
+  const paths = syncPaths(root);
+  fs.mkdirSync(path.dirname(paths.control), { recursive: true });
+  const write = list => fs.writeFileSync(paths.control, JSON.stringify({ version: 2, gatewayKey: 'fixture', models: list }));
+  write([models[0]]);
+  const monitor = startModelSync({ paths, nativeSync: false, client: { version: '3.4.36' }, interval: 60000 });
+  t.after(async () => { await monitor.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  await monitor.ready;
+  let status = JSON.parse(fs.readFileSync(paths.status, 'utf8'));
+  assert.equal(status.state, 'manual');
+  assert.equal(status.code, 'trae_version_unsupported');
+  assert.equal(status.models, 1);
+  assert.equal(status.desiredRevision, desiredRevision({ models: [models[0]] }));
+  write([models[0], models[1]]);
+  await monitor.tick();
+  status = JSON.parse(fs.readFileSync(paths.status, 'utf8'));
+  assert.equal(status.models, 2);
+  assert.notEqual(status.desiredRevision, desiredRevision({ models: [models[0]] }));
+});
+
+test('native sync monitoring applies a changed connection without waiting for reconciliation interval', async t => {
+  const f = setup(t);
+  const monitor = startModelSync({ paths: f.paths, nativeSync: true, interval: 60000,
+    apiFactory: () => f.api, credentialFactory: () => fixtureAK });
+  t.after(() => monitor.stop());
+  await monitor.ready;
+  assert.equal(f.api.entries.length, 2);
+  f.write([models[1]]);
+  await monitor.tick();
+  assert.deepEqual(f.api.entries.map(entry => entry.model), [models[1].id]);
 });
 
 test('repeating sync does not create duplicates or rewrite unchanged models', async t => {

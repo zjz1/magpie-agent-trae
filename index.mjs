@@ -9,11 +9,15 @@ const instance = Symbol.for('magpie.trae.local.bridge.v1');
 export default async function TraeLocalBridge(_input, options = {}) {
   if (!globalThis[instance]) {
     const port = options.port ?? 3498;
+    const catalogMonitor = !options.skipNativeSync;
     const client = options.skipNativeSync ? null : installation();
     const nativeSync = client?.mode === 'native';
-    const host = startHost({ port, nativeSync, includeUsage: options.includeUsage !== false,
-      sessionAttribution: options.sessionAttribution !== false });
-    const sync = nativeSync ? startModelSync({ port, app: client.app }) : null;
+    const host = startHost({ port, nativeSync, catalogMonitor, includeUsage: options.includeUsage !== false,
+      sessionAttribution: options.sessionAttribution !== false,
+      traeSessionSource: options.traeSessionSource !== false });
+    const sync = catalogMonitor ? startModelSync({
+      port, app: client?.app, nativeSync, client,
+    }) : null;
     globalThis[instance] = { host, sync };
     await host.ready;
     if (nativeSync) process.once('exit', () => {

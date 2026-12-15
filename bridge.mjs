@@ -6,6 +6,7 @@ import https from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
 import { pipeline, Transform } from 'node:stream';
 import { createSessionResolver } from './session.mjs';
+import { createTraeSessionSource } from './trae-sessions.mjs';
 
 export const DEFAULT_PORT = 3498;
 // This is a public marker for a loopback service, never an upstream key.
@@ -15,11 +16,14 @@ const VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta
 function syncStatus(file) {
   try {
     const s = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return { state: ['synced', 'disconnected', 'pending'].includes(s.state) ? s.state : 'unknown',
+    return { state: ['synced', 'disconnected', 'pending', 'manual'].includes(s.state) ? s.state : 'unknown',
       ...(Number.isInteger(s.models) ? { models: s.models } : {}),
       ...(typeof s.code === 'string' && /^[a-z_0-9]+$/.test(s.code) ? { code: s.code } : {}),
       ...(typeof s.updatedAt === 'string' ? { updatedAt: s.updatedAt } : {}),
       ...(/^[a-f0-9]{64}$/.test(s.revision || '') ? { revision: s.revision } : {}),
+      ...(/^[a-f0-9]{64}$/.test(s.desiredRevision || '') ? { desiredRevision: s.desiredRevision } : {}),
+      ...(typeof s.version === 'string' ? { version: s.version } : {}),
+      ...(['verified', 'candidate', 'cryptographically_verified'].includes(s.trust) ? { trust: s.trust } : {}),
       warnings: Array.isArray(s.warnings) ? s.warnings.map(w => ({ model: String(w.model || ''), code: String(w.code || '') })) : [] };
   } catch { return { state: 'pending', code: 'sync_status_unavailable' }; }
 }
@@ -152,7 +156,7 @@ function requestUsage(body, enabled) {
 
 export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, maxBodyBytes = 32 * 1024 * 1024,
   upstreamTimeoutMs = 600000, onRequest = () => {}, nativeSync = true, includeUsage = true,
-  sessionAttribution = true, sessionFile, sessionTtlMs } = {}) {
+  sessionAttribution = true, sessionFile, sessionTtlMs, traeSessionSource = true, catalogMonitor = nativeSync } = {}) {
   let lastRequest = null;
   let count = 0;
   let rejected = 0, lastRejection = null;
@@ -163,8 +167,10 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
   const stateFile = sessionFile === undefined && sessionAttribution
     ? path.join(path.dirname(file), 'session-state.json')
     : sessionFile;
+  const sessionSource = traeSessionSource === true ? createTraeSessionSource() : traeSessionSource || null;
   const sessions = createSessionResolver({ enabled: sessionAttribution, file: stateFile,
-    ...(Number.isFinite(sessionTtlMs) ? { ttlMs: sessionTtlMs } : {}) });
+    ...(Number.isFinite(sessionTtlMs) ? { ttlMs: sessionTtlMs } : {}),
+    source: sessionSource, writeDelayMs: 50 });
   const server = http.createServer(async (req, res) => {
     if (req.url !== '/health') {
       received++;
@@ -185,8 +191,9 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
       let c, error;
       try { c = readConnection(file, server.address()?.port ?? port); } catch (e) { error = e.message; }
       json(res, 200, { name: 'magpie-trae', version: VERSION, connected: !!c,
-        sync: nativeSync ? syncStatus(path.join(path.dirname(file), 'sync-status.json')) : { state: 'manual' },
+        sync: nativeSync || catalogMonitor ? syncStatus(path.join(path.dirname(file), 'sync-status.json')) : { state: 'manual' },
         models: c?.models.map(m => ({ id: m.id, name: m.name })) ?? [], requests: count, lastRequest, usage,
+        sessions: { ...sessions.diagnostics(), source: sessionSource?.diagnostics?.() || null },
         received, lastInbound, rejected, lastRejection, ...(error ? { error } : {}) });
       return;
     }
@@ -231,7 +238,7 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
     const headers = { authorization: `Bearer ${connection.gatewayKey}`, 'content-type': 'application/json',
       'content-length': encoded.length, 'user-agent': `trae-local/${VERSION}`, accept: body.stream ? 'text/event-stream' : 'application/json' };
     let session = null;
-    try { session = sessions.resolve(req.headers, body); } catch { /* Attribution is best-effort. */ }
+    try { session = await sessions.resolveAsync(req.headers, body); } catch { /* Attribution is best-effort. */ }
     if (session) headers['x-magpie-session'] = session.id;
     const transport = connection.url.protocol === 'https:' ? https : http;
     let reported = false;
@@ -242,6 +249,9 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
       lastRequest = { time: new Date().toISOString(), model: body.model, status,
         stream: !!body.stream, sessionHeader: session?.header ?? null,
         sessionSource: session?.source ?? 'none',
+        trustedSession: session?.trusted === true,
+        parentSession: !!session?.parentId,
+        lastHashCount: session?.lastHashCount || 0,
         messages: body.messages.length,
         userMessages: body.messages.filter(message => message?.role === 'user').length,
         tools: Array.isArray(body.tools) ? body.tools.length : 0,
@@ -294,6 +304,7 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
       server.listen(port, '127.0.0.1');
     }),
     close: () => new Promise(resolve => {
+      sessions.flush();
       for (const request of inFlight) request.destroy();
       server.close(resolve);
       server.closeAllConnections?.();

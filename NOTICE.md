@@ -15,6 +15,8 @@
 
 模型目录同步、Trae 凭据读取、Trae 账号模型写入和恢复逻辑沿用上游实现。
 
+0.5.2 拆分身份、指纹归因与状态存储，新增真实会话 ID 只读关联、多快照续接及 Windows 3.4.33 单库适配。相关实现由本仓库维护；原生构建哈希和兼容性事实参考上游 v0.4.4/v0.4.5。
+
 感谢 lmy414 和 magpie-agent-trae 原项目的所有贡献者，提供了 Trae CN 接入 Magpie 的模型同步、凭据处理和本地桥接基础。感谢 Magpie 提供 Agent 插件接口、网关、Usage 记录和 provider 路由能力。感谢 magpie-community/plugins 提供 Trae 登录信息解码的参考实现。
 
 第三方代码与素材：
@@ -35,6 +37,8 @@ Version 0.5.0 adds streaming token accounting for Trae Chat Completions requests
 Version 0.5.1 adds automatic session attribution for Trae requests. When Trae sends no session header, the bridge uses a request-body conversation ID or derives a stable `X-Magpie-Session` from a salted first-user hash and local continuation state. The state file stores only session IDs, hashes, timestamps and call counts, never prompt or reply text.
 
 The model catalog sync, Trae credential handling, account model writes and rollback logic remain based on the upstream implementation.
+
+Version 0.5.2 separates identity, fingerprint attribution and state storage, adds read-only real-session correlation, multi-snapshot continuation and Windows 3.4.33 single-library support. These changes are maintained here; native build hashes and compatibility facts refer to upstream v0.4.4/v0.4.5.
 
 Thanks to lmy414 and all upstream contributors for the Trae CN model sync, credential handling and local bridge foundation; to Magpie for its Agent interface, gateway, usage ledger and provider routing; and to magpie-community/plugins for the Trae login-state decoder reference.
 

@@ -5,6 +5,18 @@
 - Clarify GitHub installation without a fixed tag and document `magpie plugin autoupdate`.
 - Add upgrade instructions for users still pinned to `v0.5.0`.
 
+## 0.5.2
+
+- Preserve multiple fingerprint snapshots so compacted conversations with surviving history anchors, single-message continuations and restarts do not unnecessarily split a conversation. Ambiguous or independent Side Chats are never merged by a time-window heuristic.
+- Split session identity, attribution and v2 state storage; retain all session mappings by default, cap each session at 12 snapshots, index hashes, serialize concurrent attribution and debounce writes.
+- Keep incremental in-memory indexing and atomic replacement so each request touches only the matched session rather than rebuilding and serializing the complete history.
+- Add optional request-correlated, read-only Trae renderer-log lookup for real session IDs. No active-window guessing, cloud API calls, database writes or prompt/reply persistence.
+- Keep a fingerprint snapshot when a trusted real or body session ID is observed, so a later request without that correlation can fall back without splitting. Do not rename existing sessions or merge identical openings.
+- Add verified Windows 3.4.28/3.4.33 and macOS 3.4.28/3.4.32 credential layouts, including single-library builds. Windows 3.4.33 passed local installation discovery and read-only credential verification on the development machine.
+- Add Windows 3.4.36 single-library support, verified with real catalog credentials, model write/readback and provider add/remove synchronization on the development machine.
+- Watch `connection.json` and reconcile Trae's catalog after Magpie provider/model changes, with a 5-second fallback and immediate `magpie-trae sync`. Manual mode now reports the real reason and desired catalog instead of leaving stale pending status.
+- Add bounded session diagnostics to `/health` and `magpie-trae sessions list|explain`.
+
 ## 0.5.1
 
 - Attribute Trae requests to Magpie’s Usage → Sessions view when Trae sends no session header.

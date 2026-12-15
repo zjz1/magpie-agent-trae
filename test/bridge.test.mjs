@@ -54,6 +54,18 @@ test('Agent and installed plugin use the same embedded official Trae icon', () =
   assert.equal(pkg.magpie.icon, agent.icon);
 });
 
+test('health exposes the current manual sync reason instead of stale state', async t => {
+  const f = await fixture(t, null, { nativeSync: false, catalogMonitor: true });
+  fs.writeFileSync(path.join(f.root, 'sync-status.json'), JSON.stringify({ state: 'manual',
+    code: 'trae_version_unsupported', models: 3, version: '3.4.36',
+    desiredRevision: 'a'.repeat(64), updatedAt: new Date().toISOString() }));
+  const health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.sync.state, 'manual');
+  assert.equal(health.sync.code, 'trae_version_unsupported');
+  assert.equal(health.sync.models, 3);
+  assert.equal(health.sync.desiredRevision, 'a'.repeat(64));
+});
+
 test('preserves the model chosen in Trae, messages, images, tools and reasoning', async t => {
   const f = await fixture(t);
   const messages = [{ role: 'user', content: [{ type: 'text', text: 'fixture' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }];

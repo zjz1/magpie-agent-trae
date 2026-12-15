@@ -2,13 +2,13 @@
 
 [English](README.en.md)
 
-在 Trae CN 的模型菜单中使用 Magpie 配置的模型和路由组。自动同步的条目带有“· Magpie”后缀。本文适用于插件 0.5.1。
+在 Trae CN 的模型菜单中使用 Magpie 配置的模型和路由组。自动同步的条目带有“· Magpie”后缀。本文适用于插件 0.5.2。
 
-本项目基于 [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae) v0.4.1（commit `52c9f5b`）修改。0.5.0 的用量统计、0.5.1 的会话归因、诊断命令和文档改动由本仓库维护；原项目作者、贡献者和第三方说明见 [`NOTICE.md`](NOTICE.md)。
+本项目基于 [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae) v0.4.1（commit `52c9f5b`）修改。用量统计、会话归因、诊断命令、版本适配和文档改动由本仓库维护；原项目作者、贡献者和第三方说明见 [`NOTICE.md`](NOTICE.md)。
 
 ## 兼容性
 
-自动同步适用于下表中已核验的 Trae CN 构建。同步器在写入模型前会校验两个原生库的 SHA-256。未通过校验的构建请手动接入。
+自动同步适用于下表中已核验或处于候选验证通道的 Trae CN 构建。同步器在写入模型前会校验原生库的 SHA-256 和布局；候选构建还必须先用账户现有目录中的凭据通过解密验证，否则不会写入。
 
 | 平台与 Trae CN 版本 | 接入方式 | 验证范围 |
 | --- | --- | --- |
@@ -16,7 +16,11 @@
 | Windows 3.4.20 | 已核验安装支持自动同步 | 0.3.x 已验证模型新增、修改、删除和回读。 |
 | Windows 3.4.24 | 已核验安装支持自动同步 | 0.4.0 已验证凭据和登录会话。验证时用实际账户新增、查询和删除临时模型，测试条目已清理。 |
 | Windows 3.4.25（构建 2.3.108162） | 已核验安装支持自动同步 | 已验证 4 个现有模型的后台同步和 Trae 账户目录回读。 |
+| Windows 3.4.28 | 已核验构建支持自动同步 | 已验证原生布局与凭据扫描单元测试；本仓库未实测该版本客户端。 |
+| Windows 3.4.33 | 单 `harness.dll` 自动同步 | 已在本机发现安装，并完成原生库哈希与只读凭据适配验证；实际模型目录同步见下方验证说明。 |
+| Windows 3.4.36 | 单 `harness.dll` 自动同步 | 已在本机通过真实目录凭据验证、8 模型写入回读和供应商增删同步测试。 |
 | macOS 3.4.20 | 标准安装支持自动同步 | 审阅者验证了模型新增和移除，确认客户端文件未改动，应用代码签名仍有效。 |
+| macOS 3.4.28、3.4.32 | 标准安装支持自动同步 | 仅通过布局单元测试；未进行 macOS 真机验证。 |
 | 其他版本或构建（包括 macOS 3.4.24 和 3.4.25） | 手动接入 | 自动同步未经验证。 |
 | Linux | 桌面端适配未经验证 | CI 运行可移植代码的单元测试。 |
 
@@ -65,6 +69,10 @@ magpie plugin autoupdate magpie-agent-trae on
 
 **已打开的模型菜单会保留原列表。** 在 Magpie 新增或移除模型后，等同步完成，再关闭并重新打开模型菜单。切换项目或重启 Trae 也会让 Trae 重新读取目录。Windows 和 macOS 的行为相同。
 
+修改 Magpie 供应商后，如果对 Agent 暴露的模型 ID、名称或能力发生变化，插件会监听 `connection.json` 并更新 Trae 目录。请先用 `magpie-trae status` 确认 `sync.state` 为 `synced`，再重新打开模型菜单或重启 Trae。若只修改上游 API Key、账号或实际地址而模型 ID 不变，Trae 无需修改：所有请求仍先到本地桥接，再由 Magpie 路由到新供应商。
+
+`sync.state=manual` 表示当前 Trae 版本不能安全自动同步，状态中会给出原因和期望模型数；此时需要在 Trae 中手动增删模型。
+
 ### 手动接入
 
 运行 `magpie-trae setup` 查看本机桥接 URL 和本地令牌，再运行 `magpie-trae models` 查看可用的模型 ID。如果在源码目录操作，可以用 `node cli.mjs setup` 和 `node cli.mjs models`。
@@ -102,7 +110,7 @@ macOS 上的 `$APPDATA` 为空。`$APPDATA/Trae CN/User/mcp.json` 因此展开�
 
 `connect()` 返回 Magpie 网关地址、密钥和所选模型的能力信息。Magpie 宿主将这些信息写入 `~/.config/magpie-trae/connection.json`。Trae 的发现目录与连接配置分开，清空所选模型不会删除发现目录。[`trae.agent.js`](trae.agent.js)
 
-同步器将选中的模型转换为 Trae 的自定义模型配置，写入 Trae 账户服务。模型地址指向本地桥接。插件使用本机已有的 Trae 登录会话调用模型管理接口，不直接写入 Trae 的 SQLite 模型缓存。[`sync.mjs`](sync.mjs)、[`trae-api.mjs`](trae-api.mjs)
+同步器将选中的模型转换为 Trae 的自定义模型配置，写入 Trae 账户服务。模型地址统一指向本地桥接，上游供应商的密钥和实际地址留在 Magpie。插件使用本机已有的 Trae 登录会话调用模型管理接口，不直接写入 Trae 的 SQLite 模型缓存。[`sync.mjs`](sync.mjs)、[`trae-api.mjs`](trae-api.mjs)
 
 Trae 要求按原生格式编码本地令牌和空 SK（Secret Key，秘密密钥）。插件以只读方式检查两个已安装的原生库（Windows 的 DLL 或 macOS 的动态库）的 SHA-256，再读取凭据编码所需的信息。安装包不包含这些库或内置密钥。[`trae-local-token.mjs`](trae-local-token.mjs)
 
@@ -118,7 +126,7 @@ TraeWork 仍由 Trae 云端编排会话。模型请求通过 Trae 原生反向�
 
 ![模型同步、Trae 读取目录的时机与断开恢复](assets/lifecycle.zh-CN.svg)
 
-同步器每 5 秒检查连接配置。配置不变时，每 60 秒重新核对 Trae 账户中的模型目录。接口响应和回读确认也需要时间，检查间隔不等于同步耗时。[`sync.mjs`](sync.mjs)
+同步器监听连接配置变化，并保留每 5 秒检查和每 60 秒核对作为回退。目录变化会立即进入串行对账；接口响应和回读确认也需要时间。没有变化时不重写 Trae。手动模式也会持续更新状态，但不会调用 Trae 云端写接口。[`sync.mjs`](sync.mjs)
 
 每次写入前，插件先记录待完成操作，调用接口后再回读确认。若响应丢失，下次同步会先查询目录，再决定是否重试。移除模型或断开时，插件只处理日志记录的模型。用户在 Trae 中改过的条目会保留，并显示 `model_edited_in_trae`。账号变化后，插件会停止使用旧账号的日志。
 
@@ -135,13 +143,14 @@ TraeWork 仍由 Trae 云端编排会话。模型请求通过 Trae 原生反向�
 
 ## 会话与用量
 
-Magpie 将桥接请求记到 `trae-local`。「概览」汇总所有请求；「会话」只汇总 `session` 非空的记录。Trae 不发送会话头，所以 0.5.1 起桥接会自动归因：
+Magpie 将桥接请求记到 `trae-local`。「概览」汇总所有请求；「会话」只汇总 `session` 非空的记录。桥接会自动归因：
 
 - 优先使用请求中的显式会话头；
 - 其次使用请求体中的 `initial_user_message_id` 或 `conversation_id`（如果 Trae 提供）；
-- 否则根据首条用户文本的加盐哈希和本地会话状态匹配已有会话；匹配不到时创建新的 `trae-...`。
+- 有请求级关联 ID 时，从 Trae 渲染日志只读提取真实 `sessionId`，不猜测当前活跃窗口；
+- 否则使用多组历史消息指纹续接。压缩后仍共享历史消息时可续接，单条历史消息唯一匹配时也可续接；如果请求只剩一条全新的摘要且没有请求级关联 ID，会保守创建新会话，不按时间窗口猜测。
 
-桥接只保存会话 ID、哈希、时间和调用次数，不保存提示词、回复或图片正文。自动状态文件是同目录的 `session-state.json`，默认不按天数或会话数量截断，会长期保留全部会话归因记录；单条记录有固定上限，因此文件只会随会话数线性增长。设置 `"sessionAttribution": false` 可以关闭自动归因，显式会话头仍会透传。桥接不导入 Trae 本地历史；是否记录会话正文由 Magpie 的设置决定。
+桥接只保存会话 ID、哈希、时间和调用次数，不保存提示词、回复或图片正文。自动状态文件是同目录的 `session-state.json`（v2，兼容 v1），默认不按天数或会话数量截断；每个会话最多保留 12 组指纹快照，每组最多 32 个近期哈希。`"sessionAttribution": false` 关闭全部自动归因，`"traeSessionSource": false` 仅关闭日志关联。桥接不修改 Trae 数据，也不改写历史用量；会话正文和标题仍由 Magpie 的设置决定。
 
 根因、边界和验收记录见 [`docs/session-attribution.md`](docs/session-attribution.md)。
 
@@ -167,7 +176,7 @@ magpie-trae usage 7d --check
 
 ## 诊断
 
-运行 `magpie-trae status` 查看桥接与同步状态，运行 `magpie-trae models` 查看桥接提供的模型，运行 `magpie-trae usage 30d` 查看 Magpie 用量页中的 Trae 记录。在源码目录可改用 `node cli.mjs status`、`node cli.mjs models` 和 `node cli.mjs usage 30d`。
+运行 `magpie-trae status` 查看桥接与同步状态，运行 `magpie-trae sync` 立即对账，运行 `magpie-trae models` 查看桥接提供的模型，运行 `magpie-trae usage 30d` 查看 Magpie 用量页中的 Trae 记录。在源码目录可改用 `node cli.mjs status`、`node cli.mjs sync`、`node cli.mjs models` 和 `node cli.mjs usage 30d`。
 
 | 文件 | 位置 |
 | --- | --- |
@@ -182,7 +191,7 @@ magpie-trae usage 7d --check
 
 ## 开发与验证
 
-0.5.1 在 Windows 上通过了 85 项单元测试。运行测试需要 Node.js 20 或更高版本，无需安装 npm 依赖。用 `npm test` 运行测试，用 `npm pack` 检查安装包。
+运行测试需要 Node.js 20 或更高版本，无需安装 npm 依赖。用 `npm test` 运行测试，用 `npm pack` 检查安装包。`magpie-trae sessions list` 和 `magpie-trae sessions explain <session-id>` 提供只读会话诊断。
 
 `npm run acceptance` 需要本机的 Magpie 与其 Bun 宿主。脚本使用临时用户目录和本地测试服务，检查 Agent 注册、目录变化、转发、显式与会话自动归集、流式 token 用量和资源库恢复。测试夹具只在收到 `include_usage` 时返回 usage，因此能验证桥接补字段是否真的让 Magpie 记账；测试不调用真实模型账户。
 

@@ -2,9 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
+import { candidateBuild, verifiedBuild } from './trae-builds.mjs';
 
-const WINDOWS_VERSIONS = ['3.4.18', '3.4.20', '3.4.24', '3.4.25'];
-const MAC_VERSIONS = ['3.4.20'];
 
 function regOutput(args) {
   try {
@@ -58,13 +57,15 @@ export function installation({ platform = process.platform, env = process.env, h
   function inspect(app) {
     if (!app || !path.isAbsolute(app)) return;
     try {
-      const { appVersion } = JSON.parse(fs.readFileSync(path.join(app, 'product.json'), 'utf8'));
+      const { appVersion, applicationName } = JSON.parse(fs.readFileSync(path.join(app, 'product.json'), 'utf8'));
       if (typeof appVersion !== 'string' || !appVersion) return;
-      const supported = platform === 'win32'
-        ? WINDOWS_VERSIONS.includes(appVersion)
-        : platform === 'darwin' && MAC_VERSIONS.includes(appVersion) &&
-          macCandidates.some(candidate => path.relative(candidate, app) === '');
-      return { platform, mode: supported ? 'native' : 'manual', app: path.resolve(app), version: appVersion };
+      const verified = verifiedBuild(platform, appVersion);
+      const candidate = !verified && candidateBuild(platform, appVersion);
+      const supported = (verified || candidate) && (applicationName === undefined || applicationName === 'trae-cn') &&
+        (platform === 'win32' ||
+        macCandidates.some(candidate => path.relative(candidate, app) === ''));
+      return { platform, mode: supported ? 'native' : 'manual', app: path.resolve(app), version: appVersion,
+        ...(supported && candidate ? { trust: 'candidate' } : {}) };
     } catch { /* An installation may have been moved or removed. */ }
   }
   const override = env.TRAE_APP || (platform === 'darwin' && env.TRAE_CN_APP_ROOT);

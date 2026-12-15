@@ -2,13 +2,15 @@
 
 [中文](README.md)
 
-Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.5.1.
+Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.5.2.
 
 This project is a modified version of [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b`). The streaming usage accounting in 0.5.0, session attribution in 0.5.1, diagnostics and documentation are maintained in this repository. See [`NOTICE.md`](NOTICE.md) for the original authors, contributors and third-party notices.
 
+Version 0.5.2 supports verified Windows 3.4.28/3.4.33/3.4.36 and macOS 3.4.28/3.4.32 native layouts, including single-library builds. Windows 3.4.36 passed real catalog credential verification, model write/readback, and provider add/remove synchronization on the development machine; macOS changes have fixture-level verification only.
+
 ## Compatibility
 
-Native sync requires a verified Trae CN build. The sync process checks the SHA-256 hashes of both native libraries before writing models. Use manual setup if the build fails verification.
+Native sync requires a verified or candidate Trae CN build. The sync process checks native-library SHA-256 hashes and layout before writing models. A candidate build must also decode an existing account catalog credential; otherwise it fails closed without writes.
 
 | Platform and Trae CN version | Integration | Validation |
 | --- | --- | --- |
@@ -16,6 +18,7 @@ Native sync requires a verified Trae CN build. The sync process checks the SHA-2
 | Windows 3.4.20 | Native sync on verified installs | Model creation, updates, deletion, and readback were verified in 0.3.x. |
 | Windows 3.4.24 | Native sync on verified installs | In 0.4.0, credentials and the sign-in session were verified. A temporary model was added, listed, and deleted using a real account, and the test entry was cleaned up. |
 | Windows 3.4.25 (build 2.3.108162) | Native sync on verified installs | Verified background sync and Trae account catalog readback for four existing models. |
+| Windows 3.4.36 | Native sync with a single `harness.dll` | Verified on the development machine with real catalog credential proof, write/readback of eight models, and provider add/remove synchronization. |
 | macOS 3.4.20 | Native sync on standard installs | The reviewer verified model addition and removal, confirmed that client files were unchanged, and verified that the application’s code signature remained valid. |
 | Other versions or builds (including macOS 3.4.24 and 3.4.25) | Manual setup | Native sync is unverified. |
 | Linux | Desktop integration is unverified | CI runs portable unit tests. |
@@ -64,6 +67,10 @@ If you prefer manual updates, still reinstall with the command above, then run `
 Once the initial sync finishes, open Trae’s model picker and select an entry ending in `· Magpie`. Installation requires no Trae restart.
 
 **An already-open picker keeps its current list.** After adding or removing a model in Magpie, wait for sync to finish, then close and reopen the picker. Switching projects or restarting Trae also makes Trae re-read the catalog. This behavior applies on both Windows and macOS.
+
+When a Magpie provider change alters the model IDs, names, or capabilities exposed to agents, the plugin watches `connection.json` and updates Trae's catalog. Check that `magpie-trae status` reports `sync.state=synced` before reopening the picker or restarting Trae. If only an upstream API key, account, or real endpoint changes while model IDs stay the same, Trae needs no update: requests still go to the local bridge and Magpie routes them to the new upstream.
+
+`sync.state=manual` means native sync is unavailable for this Trae build. The status reports the reason and desired model count; manage those entries in Trae manually.
 
 ### Manual setup
 
@@ -118,7 +125,7 @@ The diagram shows how the plugin syncs models, when Trae reads the catalog, and 
 
 ![Model sync, when Trae reads the catalog, and disconnect rollback](assets/lifecycle.zh-CN.svg)
 
-The sync process checks the connection configuration every 5 seconds. If the configuration stays the same, it rechecks the Trae account catalog every 60 seconds. API requests and readback take additional time. [`sync.mjs`](sync.mjs)
+The sync process watches the connection configuration, with a 5-second check and 60-second reconciliation as fallbacks. A catalog change enters a serialized reconciliation immediately; API requests and readback take additional time. Unchanged models are not rewritten. Manual mode still updates status but never calls Trae cloud write APIs. [`sync.mjs`](sync.mjs)
 
 The plugin records each pending write before calling the API, then verifies it by reading the catalog. If a response is lost, the next sync checks the catalog before deciding whether to retry. On removal or disconnect, the plugin acts only on entries in the journal. It preserves user-edited entries and reports `model_edited_in_trae`. If the account changes, the plugin stops using the old account’s journal.
 
@@ -135,11 +142,13 @@ Older Windows installs may have a loader appended to `out/main.js`. For a standa
 
 ## Sessions and usage
 
-Magpie records bridge requests under `trae-local`. The Usage overview sums every request; the Sessions view only includes rows whose `session` is non-empty. Trae does not send a session header, so version 0.5.1 attributes each request automatically:
+Magpie records bridge requests under `trae-local`. The Usage overview sums every request; the Sessions view only includes rows whose `session` is non-empty. The bridge attributes each request automatically:
+
+0.5.2 adds request-correlated read-only Trae session lookup, multiple fingerprint snapshots for compacted histories, and conservative handling of ambiguous requests. It does not infer identity from the active window or a short time interval. A compacted request containing only one brand-new summary and no request-level correlation ID still creates a conservative new session. Set `"traeSessionSource": false` to disable only log correlation, or `"sessionAttribution": false` to disable all generated attribution. Historical usage is never rewritten.
 
 - an explicit session header wins;
 - a request-body `initial_user_message_id` or `conversation_id` is used next when present;
-- otherwise the bridge matches local session state using a salted hash of the first user text, and creates a new `trae-...` ID when there is no match.
+- otherwise the bridge matches local session state using salted user-message hashes and historical snapshots, and creates a new `trae-...` ID when there is no unique match.
 
 The bridge stores only session IDs, hashes, timestamps and call counts, never prompts, replies or image bytes. The state file is `session-state.json` in the same directory. It is retained without an age or session-count limit by default, so all session-attribution records stay available; each record has a fixed upper bound, so the file grows linearly with the number of sessions. Set `"sessionAttribution": false` to disable automatic attribution; explicit headers still pass through. The bridge does not import Trae’s local history. Magpie settings control conversation text recording.
 
@@ -167,7 +176,7 @@ After a request, run `node cli.mjs status` to see `lastRequest.sessionHeader`, `
 
 ## Diagnostics
 
-Run `magpie-trae status` for bridge and sync status, `magpie-trae models` for models available through the bridge, and `magpie-trae usage 30d` for Trae rows on Magpie’s Usage page. From a source checkout, use `node cli.mjs status`, `node cli.mjs models`, and `node cli.mjs usage 30d`.
+Run `magpie-trae status` for bridge and sync status, `magpie-trae sync` for an immediate reconciliation, `magpie-trae models` for models available through the bridge, and `magpie-trae usage 30d` for Trae rows on Magpie’s Usage page. From a source checkout, use `node cli.mjs status`, `node cli.mjs sync`, `node cli.mjs models`, and `node cli.mjs usage 30d`.
 
 | File | Location |
 | --- | --- |
@@ -182,7 +191,7 @@ Connection configuration and recovery journals may contain credentials. For issu
 
 ## Development and validation
 
-Version 0.5.1 passed 85 unit tests on Windows. Run `npm test` with Node.js 20 or later. No npm dependencies are required. Use `npm pack` to check the package contents.
+Run `npm test` with Node.js 20 or later. No npm dependencies are required. Use `npm pack` to check the package contents. Version 0.5.2 retains bounded per-session fingerprint snapshots, supports verified Windows 3.4.33 and macOS 3.4.32 single-library layouts, and adds read-only session diagnostics. macOS compatibility has only fixture-level verification.
 
 `npm run acceptance` requires a local Magpie installation and its Bun host. The script uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, explicit and automatic session grouping, streaming token usage, and Library restoration. Its fixture returns usage only when it receives `include_usage`, so it verifies that the bridge’s field actually makes Magpie record tokens. It does not call real model accounts.
 

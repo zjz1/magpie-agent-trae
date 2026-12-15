@@ -1,6 +1,6 @@
 {
   "name": "magpie-agent-trae",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Trae CN 接入 Magpie：原生模型同步、流式 token 用量、会话归因与用量诊断。English: Use Magpie models in Trae CN with native model sync, streaming token usage, session attribution and usage diagnostics.",
   "type": "module",
   "main": "./index.mjs",
@@ -10,6 +10,12 @@
     "installation.mjs",
     "bridge.mjs",
     "session.mjs",
+    "session-identity.mjs",
+    "session-attribution.mjs",
+    "session-store.mjs",
+    "trae-sessions.mjs",
+    "trae-builds.mjs",
+    "trae-codec-layout.mjs",
     "usage.mjs",
     "cli.mjs",
     "README.md",
@@ -49,7 +55,8 @@
     "options": {
       "port": 3498,
       "includeUsage": true,
-      "sessionAttribution": true
+      "sessionAttribution": true,
+      "traeSessionSource": true
     },
     "name": "Trae CN (Magpie models)"
   },
