@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.4
+
+- Add conservative terminal-frame repair for successful Chat SSE streams. Normal chunks stay byte-for-byte unchanged; when an upstream ends without `finish_reason` or `[DONE]`, the bridge adds only the missing standard terminal event and keeps the original content and ordering.
+- Repair only when the stream has clear completion evidence: an existing `finish_reason`, complete tool-call arguments, or an explicit empty-delta end hint. Ordinary text EOF, incomplete tool arguments and upstream error events are not turned into success.
+- Expose `streamRepair` totals in `/health` and a safe `lastRequest.streamRepair` summary with state, counters and booleans only.
+- Add unit coverage for missing tool-call termination, missing `[DONE]`, a missing `finish_reason` before `[DONE]`, incomplete tool arguments, ordinary text EOF and upstream error frames.
+- Add real-Magpie acceptance coverage that ends a complete tool call without `finish_reason` or `[DONE]` and verifies the bridge completes the stream before Trae.
+- Verify the 0.5.3 synchronization changes against a real Trae CN 3.4.36 account with a controlled temporary model create, update, delete and catalog readback; all temporary state was removed and the existing 8 managed models remained intact.
+
 ## 0.5.3
 
 - Read Magpie Trae usage with a `limit=1` total probe followed by pages of at most 500 rows, so accounts with more than one page are no longer silently truncated.

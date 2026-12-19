@@ -91,20 +91,118 @@ function payloadUsage(payload) {
   return normalizeUsage(payload.usage ?? payload.response?.usage, model);
 }
 
-export function createUsageTap(contentType = '') {
+const TOOL_ARGUMENT_CAPTURE = 2 * 1024 * 1024;
+
+function createToolArgumentState() {
+  const stack = [];
+  let started = false, complete = false, invalid = false, inString = false, escaped = false;
+  let captured = '', capturedLength = 0, overflow = false;
+  const push = text => {
+    if (typeof text !== 'string' || !text) return;
+    capturedLength += text.length;
+    if (!overflow) {
+      if (capturedLength > TOOL_ARGUMENT_CAPTURE) {
+        overflow = true;
+        captured = '';
+      } else {
+        captured += text;
+      }
+    }
+    for (const char of text) {
+      if (invalid) return;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === '"') inString = false;
+        continue;
+      }
+      if (char === '"') {
+        if (!started) { invalid = true; return; }
+        inString = true;
+        continue;
+      }
+      if (/\s/.test(char)) continue;
+      if (!started) {
+        if (char !== '{') { invalid = true; return; }
+        started = true;
+        stack.push(char);
+        continue;
+      }
+      if (complete) { invalid = true; return; }
+      if (char === '{' || char === '[') {
+        stack.push(char);
+      } else if (char === '}') {
+        if (stack.pop() !== '{') { invalid = true; return; }
+        if (stack.length === 0) complete = true;
+      } else if (char === ']') {
+        if (stack.pop() !== '[') { invalid = true; return; }
+      }
+    }
+  };
+  const isComplete = () => {
+    if (!capturedLength || invalid || !started || !complete || inString || escaped || stack.length) return false;
+    if (overflow) return true;
+    try { JSON.parse(captured); return true; } catch { return false; }
+  };
+  return { push, isComplete };
+}
+
+export function createUsageTap(contentType = '', { repair = false, fallbackModel = '' } = {}) {
   const sse = contentType.toLowerCase().startsWith('text/event-stream');
   const decoder = new StringDecoder('utf8');
   let pending = '', whole = '', event = [], last = null;
+  let tail = '';
+  const guard = {
+    finishReasonSeen: false, doneSeen: false, errorSeen: false, meaningful: false, lateUsage: false,
+    emptyDeltaSeen: false, malformed: false, meta: {},
+  };
+  const tools = new Map();
+  const choiceIndexes = new Set();
+  let repairResult = null;
   const take = payload => {
     const usage = payloadUsage(payload);
     if (usage) last = usage;
+    if (!sse || !payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+    if (payload.error !== undefined && payload.error !== null) guard.errorSeen = true;
+    if (typeof payload.id === 'string' && payload.id.length <= 200) guard.meta.id = payload.id;
+    if (Number.isSafeInteger(payload.created) && payload.created > 0) guard.meta.created = payload.created;
+    if (typeof payload.model === 'string' && payload.model.length <= 200) guard.meta.model = payload.model;
+    const choices = Array.isArray(payload.choices) ? payload.choices : [];
+    if (!choices.length && payload.usage && !guard.finishReasonSeen) guard.lateUsage = true;
+    for (const choice of choices) {
+      if (!choice || typeof choice !== 'object') continue;
+      if (Number.isInteger(choice.index)) choiceIndexes.add(choice.index);
+      if (typeof choice.finish_reason === 'string' && choice.finish_reason) guard.finishReasonSeen = true;
+      const delta = choice.delta;
+      if (!delta || typeof delta !== 'object') continue;
+      if (!Object.keys(delta).length && !choice.finish_reason) guard.emptyDeltaSeen = true;
+      if ((typeof delta.content === 'string' && delta.content.length) ||
+          (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length) ||
+          (typeof delta.reasoning === 'string' && delta.reasoning.length)) guard.meaningful = true;
+      if (!Array.isArray(delta.tool_calls) || !delta.tool_calls.length) continue;
+      guard.meaningful = true;
+      const choiceIndex = Number.isInteger(choice.index) ? choice.index : 0;
+      for (const call of delta.tool_calls) {
+        if (!call || typeof call !== 'object') continue;
+        const toolIndex = Number.isInteger(call.index) ? call.index : 0;
+        const key = `${choiceIndex}:${toolIndex}`;
+        if (!tools.has(key)) tools.set(key, createToolArgumentState());
+        const args = call.function?.arguments;
+        if (typeof args === 'string') tools.get(key).push(args);
+      }
+    }
   };
   const flushEvent = () => {
     if (!event.length) return;
     const data = event.join('\n').trim();
     event = [];
-    if (!data || data === '[DONE]') return;
-    try { take(JSON.parse(data)); } catch { /* A partial event is not usable for diagnostics. */ }
+    if (!data) return;
+    if (data === '[DONE]') {
+      if (sse) guard.doneSeen = true;
+      return;
+    }
+    try { take(JSON.parse(data)); }
+    catch { if (sse && /^[\[{]/.test(data)) guard.malformed = true; }
   };
   const line = raw => {
     const text = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
@@ -116,10 +214,71 @@ export function createUsageTap(contentType = '') {
     const joined = event.join('\n').trim();
     try { JSON.parse(joined); flushEvent(); } catch { /* Keep reading a multiline event. */ }
   };
+  const toolArguments = () => {
+    const toolCallCount = tools.size;
+    const toolArgumentsComplete = toolCallCount
+      ? [...tools.values()].every(tool => tool.isComplete())
+      : null;
+    return { toolCallCount, toolArgumentsComplete };
+  };
+  const synthesisReason = () => {
+    const { toolCallCount, toolArgumentsComplete } = toolArguments();
+    if (!guard.meaningful || guard.errorSeen || guard.malformed || guard.lateUsage) return null;
+    if (toolCallCount) return toolArgumentsComplete ? 'tool_calls' : null;
+    return guard.emptyDeltaSeen ? 'stop' : null;
+  };
+  const finishChunk = reason => {
+    const index = choiceIndexes.size === 1 ? [...choiceIndexes][0] : 0;
+    const id = guard.meta.id || 'chatcmpl-magpie-trae';
+    const created = guard.meta.created || Math.floor(Date.now() / 1000);
+    const model = guard.meta.model || fallbackModel || 'unknown';
+    return `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model,
+      choices: [{ index, delta: {}, finish_reason: reason }] })}\n\n`;
+  };
+  const status = () => {
+    const { toolCallCount, toolArgumentsComplete } = toolArguments();
+    let state = 'not_sse';
+    if (sse) {
+      if (guard.malformed) state = 'malformed';
+      else if (guard.errorSeen) state = 'upstream_error';
+      else if (guard.doneSeen) state = guard.finishReasonSeen ? 'complete'
+        : repairResult?.addedFinish ? 'repaired_finish_before_done' : 'missing_finish_before_done';
+      else if (guard.finishReasonSeen) state = repairResult?.repaired ? 'repaired_done' : 'missing_done';
+      else if (guard.lateUsage) state = 'missing_finish_after_usage';
+      else if (toolCallCount && !toolArgumentsComplete) state = 'incomplete_tool_arguments';
+      else if (guard.meaningful) state = repairResult?.repaired ? 'repaired_finish' : 'missing_finish';
+      else state = 'empty';
+    }
+    return {
+      sse, state,
+      repaired: repairResult?.repaired === true,
+      addedFinish: repairResult?.addedFinish === true,
+      addedDone: repairResult?.addedDone === true,
+      finishReasonSeen: guard.finishReasonSeen,
+      doneSeen: guard.doneSeen,
+      toolCalls: toolCallCount,
+      toolArgumentsComplete,
+    };
+  };
+  const finishEvent = thisStream => {
+    if (!repair || !sse || guard.doneSeen || guard.malformed || guard.errorSeen || guard.lateUsage) return;
+    let reason = guard.finishReasonSeen ? 'already_present' : synthesisReason();
+    if (!reason) return;
+    const newline = tail.endsWith('\n\n') || tail.endsWith('\r\n\r\n') ? ''
+      : tail.endsWith('\n') ? '\n' : '\n\n';
+    let output = '';
+    if (reason !== 'already_present') output += finishChunk(reason);
+    output += 'data: [DONE]\n\n';
+    thisStream.push(newline + output);
+    repairResult = { repaired: true, addedFinish: reason !== 'already_present', addedDone: true };
+  };
   const stream = new Transform({
     transform(chunk, _encoding, callback) {
+      const previousTail = tail;
       if (sse) {
-        pending += decoder.write(chunk);
+        const decoded = decoder.write(chunk);
+        pending += decoded;
+        tail = (tail + decoded).slice(-4);
         for (let i; (i = pending.indexOf('\n')) >= 0;) {
           line(pending.slice(0, i));
           pending = pending.slice(i + 1);
@@ -128,13 +287,37 @@ export function createUsageTap(contentType = '') {
       } else if (whole.length <= 8 * 1024 * 1024) {
         whole += decoder.write(chunk);
       }
-      callback(null, chunk);
+      let output = chunk;
+      if (sse && repair && guard.doneSeen && !guard.finishReasonSeen && !repairResult) {
+        const reason = synthesisReason();
+        if (reason) {
+          const marker = Buffer.from('data: [DONE]');
+          let at = output.lastIndexOf(marker);
+          while (at >= 0) {
+            let after = at + marker.length;
+            while (after < output.length && (output[after] === 0x20 || output[after] === 0x09)) after++;
+            const startsLine = at > 0 ? output[at - 1] === 0x0a
+              : previousTail === '' || previousTail.endsWith('\n');
+            const endsLine = after === output.length || output[after] === 0x0a || output[after] === 0x0d;
+            if (startsLine && endsLine) {
+              output = Buffer.concat([output.subarray(0, at), Buffer.from(finishChunk(reason)), output.subarray(at)]);
+              repairResult = { repaired: true, addedFinish: true, addedDone: false };
+              break;
+            }
+            at = at > 0 ? output.lastIndexOf(marker, at - 1) : -1;
+          }
+        }
+      }
+      callback(null, output);
     },
     flush(callback) {
       if (sse) {
-        pending += decoder.end();
+        const decoded = decoder.end();
+        pending += decoded;
+        tail = (tail + decoded).slice(-4);
         if (pending) line(pending);
         flushEvent();
+        finishEvent(this);
       } else if (whole) {
         whole += decoder.end();
         try { take(JSON.parse(whole)); } catch { /* A non-JSON body has no usage to report. */ }
@@ -142,7 +325,7 @@ export function createUsageTap(contentType = '') {
       callback();
     },
   });
-  return { stream, usage: () => last };
+  return { stream, usage: () => last, guard: status };
 }
 
 function requestUsage(body, enabled) {
@@ -163,6 +346,8 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
   let received = 0, lastInbound = null;
   const usage = { requests: 0, withUsage: 0, zeroUsage: 0, promptTokens: 0, completionTokens: 0,
     cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, last: null };
+  const streamRepair = { inspected: 0, repaired: 0, repairedFinish: 0, repairedDone: 0,
+    incomplete: 0, malformed: 0 };
   const inFlight = new Set();
   const stateFile = sessionFile === undefined && sessionAttribution
     ? path.join(path.dirname(file), 'session-state.json')
@@ -192,7 +377,7 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
       try { c = readConnection(file, server.address()?.port ?? port); } catch (e) { error = e.message; }
       json(res, 200, { name: 'magpie-trae', version: VERSION, connected: !!c,
         sync: nativeSync || catalogMonitor ? syncStatus(path.join(path.dirname(file), 'sync-status.json')) : { state: 'manual' },
-        models: c?.models.map(m => ({ id: m.id, name: m.name })) ?? [], requests: count, lastRequest, usage,
+        models: c?.models.map(m => ({ id: m.id, name: m.name })) ?? [], requests: count, lastRequest, usage, streamRepair,
         sessions: { ...sessions.diagnostics(), source: sessionSource?.diagnostics?.() || null },
         received, lastInbound, rejected, lastRejection, ...(error ? { error } : {}) });
       return;
@@ -246,6 +431,15 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
     const report = status => {
       if (reported) return; reported = true;
       const seen = usageTap?.usage() ?? null;
+      const guard = usageTap?.guard?.() ?? null;
+      if (guard?.sse) {
+        streamRepair.inspected++;
+        if (guard.repaired) streamRepair.repaired++;
+        if (guard.addedFinish) streamRepair.repairedFinish++;
+        if (guard.addedDone) streamRepair.repairedDone++;
+        if (guard.state === 'incomplete_tool_arguments') streamRepair.incomplete++;
+        if (guard.state === 'malformed') streamRepair.malformed++;
+      }
       lastRequest = { time: new Date().toISOString(), model: body.model, status,
         stream: !!body.stream, sessionHeader: session?.header ?? null,
         sessionSource: session?.source ?? 'none',
@@ -257,7 +451,7 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
         tools: Array.isArray(body.tools) ? body.tools.length : 0,
         images: body.messages.reduce((n, m) => n + (Array.isArray(m?.content) ? m.content.filter(c => c?.type === 'image_url').length : 0), 0),
         ...(typeof body.reasoning_effort === 'string' ? { reasoningEffort: body.reasoning_effort.slice(0, 24) } : {}),
-        usageRequested, usage: seen, durationMs: Date.now() - started };
+        usageRequested, usage: seen, ...(guard ? { streamRepair: guard } : {}), durationMs: Date.now() - started };
       count++;
       usage.requests++;
       if (seen && (seen.promptTokens > 0 || seen.completionTokens > 0)) {
@@ -278,8 +472,13 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
       const out = { 'cache-control': 'no-store', 'x-accel-buffering': 'no' };
       for (const name of ['content-type', 'content-encoding', 'retry-after']) if (response.headers[name]) out[name] = response.headers[name];
       res.writeHead(response.statusCode || 502, out);
-      // The tap only reads token counts; every chunk is forwarded unchanged.
-      usageTap = createUsageTap(String(response.headers['content-type'] || ''));
+      // Normal chunks stay byte-for-byte; only a missing SSE terminal frame is added.
+      const encoding = String(response.headers['content-encoding'] || '').toLowerCase();
+      usageTap = createUsageTap(String(response.headers['content-type'] || ''), {
+        repair: body.stream && (response.statusCode || 502) >= 200 && (response.statusCode || 502) < 300 &&
+          (!encoding || encoding === 'identity'),
+        fallbackModel: body.model,
+      });
       pipeline(response, usageTap.stream, res, () => report(response.statusCode || 502));
     });
     inFlight.add(upstream);

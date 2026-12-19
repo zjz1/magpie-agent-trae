@@ -2,11 +2,11 @@
 
 [中文](README.md)
 
-Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.5.3, including paginated usage, credential-rotation detection, batch write backoff and stale-entry cleanup.
+Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.5.4, including streaming terminal-frame protection, paginated usage, credential-rotation detection, batch write backoff and stale-entry cleanup.
 
 This project is a modified version of [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b`). Usage accounting, session attribution, diagnostics, compatibility work and documentation are maintained in this project. See [`NOTICE.md`](NOTICE.md) for the original authors, contributors and third-party notices.
 
-Native-layout support currently covers Windows 3.4.28/3.4.33/3.4.36 and macOS 3.4.28/3.4.32, including single-library builds. Windows 3.4.36 has passed real catalog credential verification, model write/readback and provider add/remove synchronization. macOS layout support has fixture-level verification only.
+Native-layout support currently covers Windows 3.4.28/3.4.33/3.4.36 and macOS 3.4.28/3.4.32, including single-library builds. Windows 3.4.36 has passed real catalog credential verification, model write/readback, a temporary-model create/update/delete smoke test and provider add/remove synchronization. macOS layout support has fixture-level verification only.
 
 ## Compatibility
 
@@ -20,7 +20,7 @@ Native sync requires a verified or candidate Trae CN build. The sync process che
 | Windows 3.4.25 (build 2.3.108162) | Native sync on verified installs | Background sync and Trae account catalog readback are verified for four existing models. |
 | Windows 3.4.28 | Native sync on verified installs | Native-layout and credential-scanner unit tests pass; the client itself has not been tested. |
 | Windows 3.4.33 | Native sync with a single `harness.dll` | Installation discovery, native-library hashes and read-only credential adaptation are verified; model-catalog write regression is still pending. |
-| Windows 3.4.36 | Native sync with a single `harness.dll` | Real catalog credential verification, eight-model write/readback and provider add/remove synchronization have passed. |
+| Windows 3.4.36 | Native sync with a single `harness.dll` | Real catalog credential verification, eight-model write/readback, a temporary-model create/update/delete smoke test and provider add/remove synchronization have passed. |
 | macOS 3.4.20 | Native sync on standard installs | Model addition and removal are verified, including unchanged client files and a valid application code signature. |
 | macOS 3.4.28, 3.4.32 | Native sync on standard installs | Layout unit tests only; not yet verified on macOS hardware. |
 | Other versions or builds (including macOS 3.4.24 and 3.4.25) | Manual setup | Native sync is unverified. |
@@ -120,7 +120,7 @@ Trae requires its native encoding for the local token and the empty secret key (
 
 Trae’s cloud still orchestrates TraeWork sessions. Model requests reach the local bridge through Trae’s reverse tunnel, then Magpie calls the upstream according to its provider and routing configuration.
 
-The bridge listens on `127.0.0.1:3498` by default and accepts only local requests. It rejects browser `Origin` headers and checks the local `Host`, local token, and selected model ID. It forwards with the Magpie gateway key and preserves the request body and response stream. Streaming requests get `stream_options.include_usage: true`, so the upstream returns token usage; response bytes are left unchanged. If the downstream connection closes early, the bridge closes the corresponding upstream request. [`bridge.mjs`](bridge.mjs)
+The bridge listens on `127.0.0.1:3498` by default and accepts only local requests. It rejects browser `Origin` headers and checks the local `Host`, local token, and selected model ID. It forwards with the Magpie gateway key and preserves the request body and response stream. Streaming requests get `stream_options.include_usage: true`, so the upstream returns token usage. Normal SSE chunks stay byte-for-byte unchanged; only a successful stream missing its standard terminal frame gets `finish_reason` or `[DONE]` added from explicit completion evidence. If the downstream connection closes early, the bridge closes the corresponding upstream request. [`bridge.mjs`](bridge.mjs)
 
 ### Sync and rollback
 
@@ -182,6 +182,8 @@ If a provider rejects `stream_options`, set the plugin option `"includeUsage": f
 
 After a request, run `node cli.mjs status` to see `lastRequest.sessionHeader`, `lastRequest.sessionSource` and `lastRequest.usage`. `sessionHeader` shows the header name the bridge recognized and is `null` for automatic attribution. `sessionSource` is `header`, `body`, `first-user`, `continuation` or `none`.
 
+`/health` also exposes `streamRepair` totals and `lastRequest.streamRepair`. The latter contains only state, booleans and counters, never response text. It helps determine whether a Trae stream-end error coincides with an upstream stream missing `finish_reason` or `[DONE]`.
+
 ## Diagnostics
 
 Run `magpie-trae status` for bridge and sync status, `magpie-trae sync` for an immediate reconciliation, `magpie-trae cleanup` to preview stale loopback entries, `magpie-trae models` for models available through the bridge, and `magpie-trae usage 30d` for Trae rows on Magpie’s Usage page. From a source checkout, use the corresponding `node cli.mjs` subcommands.
@@ -201,9 +203,9 @@ Connection configuration and recovery journals may contain credentials. For issu
 
 Run `npm test` with Node.js 20 or later. No npm dependencies are required. Use `npm pack` to check the package contents. macOS compatibility has fixture-level verification only.
 
-`npm run acceptance` requires an installed Magpie and its Bun host. The script uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, explicit and automatic session grouping, streaming token usage, usage pagination and Library restoration. Its fixture returns usage only when it receives `include_usage`, so it verifies that the bridge’s field actually makes Magpie record tokens. It does not call real model accounts.
+`npm run acceptance` requires an installed Magpie and its Bun host. The script uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, explicit and automatic session grouping, streaming token usage, repair of a missing SSE terminal frame, usage pagination and Library restoration. Its fixture returns usage only when it receives `include_usage`, so it verifies that the bridge’s field actually makes Magpie record tokens. It does not call real model accounts.
 
-The long-session `3003 / SSE finish` error remains open. Diagnostics observed failed continuation after a tool result was submitted and HTTP 500 responses from Trae’s cloud. The root cause is unconfirmed.
+`3003` is Trae’s `MODEL_FAIL` code, and `SSE finish` identifies a stream-end failure. The bridge now repairs missing standard terminal frames in successful Chat SSE streams, with real-Magpie acceptance coverage for a complete tool call that ends without one. This addresses the missing-terminal-frame class; Trae cloud HTTP 500 responses, tool-result continuation failures and the remaining root cause in a real Trae long session are not fully confirmed.
 
 ## License and sources
 

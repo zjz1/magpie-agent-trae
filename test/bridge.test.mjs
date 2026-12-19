@@ -156,6 +156,116 @@ test('adds stream usage and reports token counts without changing the stream', a
   assert.equal(health.lastRequest.usageRequested, true); assert.equal(health.lastRequest.usage.promptTokens, 4);
 });
 
+test('completes a tool-call stream that ends without finish_reason or [DONE]', async t => {
+  const prefix = [
+    'data: {"id":"chatcmpl-tail","created":123,"model":"fixture/first","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n',
+    'data: {"id":"chatcmpl-tail","created":123,"model":"fixture/first","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"calc","arguments":"{\\"n\\":"}}]},"finish_reason":null}]}\n\n',
+    'data: {"id":"chatcmpl-tail","created":123,"model":"fixture/first","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"2}"}}]},"finish_reason":null}]}\n\n',
+  ].join('');
+  const f = await fixture(t, async (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const chunk of [prefix.slice(0, 80), prefix.slice(80, 190), prefix.slice(190)]) res.write(chunk);
+    res.end();
+  });
+  const response = await f.send({ stream: true });
+  const text = await response.text();
+  assert.ok(text.startsWith(prefix));
+  const appended = text.slice(prefix.length).trimEnd().split('\n\n');
+  assert.equal(appended.length, 2);
+  const finish = JSON.parse(appended[0].replace(/^data:\s*/, ''));
+  assert.equal(finish.id, 'chatcmpl-tail');
+  assert.equal(finish.model, 'fixture/first');
+  assert.equal(finish.choices[0].finish_reason, 'tool_calls');
+  assert.deepEqual(finish.choices[0].delta, {});
+  assert.equal(appended[1], 'data: [DONE]');
+  const health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.streamRepair.inspected, 1);
+  assert.equal(health.streamRepair.repaired, 1);
+  assert.equal(health.streamRepair.repairedFinish, 1);
+  assert.equal(health.streamRepair.repairedDone, 1);
+  assert.equal(health.lastRequest.streamRepair.state, 'repaired_finish');
+  assert.equal(health.lastRequest.streamRepair.toolArgumentsComplete, true);
+});
+
+test('adds only [DONE] when a finish_reason ended the stream without a terminator', async t => {
+  const chunk = 'data: {"id":"chatcmpl-done","created":123,"model":"fixture/first","choices":[{"index":0,"delta":{"content":"fixture"},"finish_reason":"stop"}]}\n\n';
+  const f = await fixture(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(chunk);
+    res.end();
+  });
+  const text = await (await f.send({ stream: true })).text();
+  assert.equal(text, `${chunk}data: [DONE]\n\n`);
+  const health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.lastRequest.streamRepair.state, 'repaired_done');
+  assert.equal(health.lastRequest.streamRepair.addedFinish, false);
+  assert.equal(health.lastRequest.streamRepair.addedDone, true);
+});
+
+test('inserts a missing finish_reason before an existing [DONE]', async t => {
+  const prefix = 'data: {"id":"chatcmpl-before-done","created":123,"model":"fixture/first","choices":[{"index":0,"delta":{"content":"fixture"},"finish_reason":null}]}\n\n' +
+    'data: {"id":"chatcmpl-before-done","created":123,"model":"fixture/first","choices":[{"index":0,"delta":{},"finish_reason":null}]}\n\n';
+  const f = await fixture(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(prefix);
+    res.end('data: [DONE]\n\n');
+  });
+  const text = await (await f.send({ stream: true })).text();
+  const at = text.indexOf('data: [DONE]');
+  assert.ok(at > prefix.length);
+  const inserted = text.slice(prefix.length, at).trim().replace(/^data:\s*/, '');
+  const finish = JSON.parse(inserted);
+  assert.equal(finish.choices[0].finish_reason, 'stop');
+  assert.equal(text.slice(at), 'data: [DONE]\n\n');
+  const health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.streamRepair.repaired, 1);
+  assert.equal(health.streamRepair.repairedFinish, 1);
+  assert.equal(health.streamRepair.repairedDone, 0);
+  assert.equal(health.lastRequest.streamRepair.state, 'repaired_finish_before_done');
+});
+
+test('does not turn an ordinary text EOF into a successful stop', async t => {
+  const chunk = 'data: {"choices":[{"index":0,"delta":{"content":"fixture"},"finish_reason":null}]}\n\n';
+  const f = await fixture(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(chunk);
+    res.end();
+  });
+  assert.equal(await (await f.send({ stream: true })).text(), chunk);
+  const health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.streamRepair.repaired, 0);
+  assert.equal(health.lastRequest.streamRepair.state, 'missing_finish');
+});
+
+test('does not mark incomplete tool arguments as finished', async t => {
+  const chunk = 'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"calc","arguments":"{\\"n\\":"}}]},"finish_reason":null}]}\n\n';
+  const f = await fixture(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(chunk);
+    res.end();
+  });
+  assert.equal(await (await f.send({ stream: true })).text(), chunk);
+  const health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.streamRepair.inspected, 1);
+  assert.equal(health.streamRepair.repaired, 0);
+  assert.equal(health.streamRepair.incomplete, 1);
+  assert.equal(health.lastRequest.streamRepair.state, 'incomplete_tool_arguments');
+  assert.equal(health.lastRequest.streamRepair.toolArgumentsComplete, false);
+});
+
+test('does not conceal an upstream error event with a synthetic finish', async t => {
+  const chunk = 'data: {"error":{"message":"fixture upstream failure","type":"api_error"}}\n\n';
+  const f = await fixture(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(chunk);
+    res.end();
+  });
+  assert.equal(await (await f.send({ stream: true })).text(), chunk);
+  const health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.streamRepair.repaired, 0);
+  assert.equal(health.lastRequest.streamRepair.state, 'upstream_error');
+});
+
 test('does not inject stream usage when the plugin option disables it', async t => {
   const f = await fixture(t, undefined, { includeUsage: false });
   await (await f.send({ stream: true })).text();

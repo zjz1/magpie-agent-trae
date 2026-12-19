@@ -59,7 +59,7 @@ if (body.stream) {
 
 - 只对 `stream: true` 的 Chat 请求生效。
 - 保留调用方已有的其他 `stream_options` 字段。
-- 不修改响应字节，仍按原始 SSE 转发。
+- 正常结束的 SSE 流按原始字节转发；仅在成功流缺少标准结束帧时补齐缺失的 `finish_reason` 或 `[DONE]`。
 - 默认开启，可通过插件选项 `"includeUsage": false` 关闭。
 - Magpie 的 usage sniffer 正常记账，不经过外部上报接口，不会重复计数。
 
@@ -83,6 +83,19 @@ Magpie 的用量接口每页最多返回 500 条明细。0.5.2 及以前的 `usa
 
 分页只调用本机 Magpie 网关，网关密钥仍不会发送到远程地址。历史 `usage.jsonl` 不会被改写。
 
+## 0.5.4 流式终止帧保护
+
+Trae 将 `3003` 定义为 `MODEL_FAIL`，界面中的 `SSE finish` 表示流结束阶段失败。Magpie 的公共问题 [`#5289`](https://github.com/yetone/magpie/issues/5289) 记录了一类相关现象：长上下文或工具调用时，上游以 HTTP 200 正常关闭，却没有发送 `finish_reason` 或 `[DONE]`；严格 OpenAI 客户端会把整轮判为未完成。
+
+桥接现在会检查成功的 Chat SSE 响应。正常分片保持原字节不变；只有缺少标准结束帧且存在明确完成证据时才修复：
+
+- 已有 `finish_reason` 但缺少 `[DONE]`：只追加 `data: [DONE]`。
+- 工具调用参数已完整闭合，但缺少 `finish_reason`：补 `finish_reason: "tool_calls"`，再补 `[DONE]`。
+- 上游发出明确的空增量结束提示，且已有文本或推理内容：补 `finish_reason: "stop"`，再补 `[DONE]`。
+- 普通文本断尾、不完整工具参数、JSON 损坏或上游错误事件：不伪装成成功，只记录诊断。
+
+`/health` 的 `streamRepair` 汇总和 `lastRequest.streamRepair` 只暴露状态、布尔值和计数，不包含提示词、回复或工具参数正文。
+
 ## 验证
 
 ### 单元测试
@@ -92,7 +105,8 @@ Magpie 的用量接口每页最多返回 500 条明细。0.5.2 及以前的 `usa
 - 流式请求补 `include_usage`，并保留其他 `stream_options`。
 - 非流式请求不补。
 - 关闭选项后不补。
-- SSE 字节完全不变。
+- 正常流保持原始 SSE 字节；缺少结束帧的成功流仅补齐标准结束帧。
+- 完整工具调用断尾、缺失 `[DONE]`、`[DONE]` 前缺失 `finish_reason`、普通文本断尾、不完整工具参数和上游错误事件。
 - `/health` 统计 prompt、completion、cache read 等 token。
 - CLI 用量汇总和本地网关校验。
 - 总数探测、超过 500 条的多页读取、安全上限、空结果、零 token 和 HTTP 错误。
@@ -107,6 +121,14 @@ Real Magpie records token usage for a streamed Trae request
 ```
 
 这说明补字段确实穿过了 Magpie 的原生 Chat 转发路径，并写入真实 usage ledger。
+
+验收还包含：
+
+```text
+Real Magpie completes a missing SSE terminal frame before Trae
+```
+
+夹具在完整工具调用后直接断开，不发送 `finish_reason` 或 `[DONE]`；桥接必须在真实 Magpie 转发路径之后补齐标准结束帧。
 
 ### 真实 Ollama Cloud
 

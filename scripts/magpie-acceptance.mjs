@@ -51,6 +51,14 @@ const fixture = http.createServer(async (req, res) => {
   res.writeHead(200, { 'content-type': body.stream ? 'text/event-stream' : 'application/json' });
   const withUsage = !body.stream || body.stream_options?.include_usage === true;
   const usage = { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 };
+  if (body.stream && body.messages?.some(message => message.role === 'user' && message.content === 'missing-tail-fixture')) {
+    const chunk = { id: 'fixture-tail', created: 123, model: 'fixture/second', choices: [{ index: 0,
+      delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'fixture', arguments: '{"ok":true}' } }] },
+      finish_reason: null }], usage };
+    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    res.end();
+    return;
+  }
   const reply = { id: 'fixture', object: 'chat.completion', model: body.model, choices: [{ index: 0,
     message: { role: 'assistant', content: `accepted-${body.model}` }, finish_reason: 'stop' }], ...(withUsage ? { usage } : {}) };
   if (body.stream) {
@@ -177,6 +185,19 @@ try {
     return !!row && row.in > 0 && row.out > 0;
   }, 'stream usage in real Magpie');
   pass('Real Magpie records token usage for a streamed Trae request');
+  response = await send(true, 'fixture/second', { 'x-magpie-session': 'stream-tail-repair' },
+    [{ role: 'user', content: 'missing-tail-fixture' }]);
+  assert.equal(response.status, 200);
+  const repairedStream = await response.text();
+  const repairedEvents = repairedStream.split('\n\n').map(event => event.replace(/^data:\s*/, '').trim()).filter(Boolean);
+  assert.equal(repairedEvents.at(-1), '[DONE]');
+  const repairedFinish = JSON.parse(repairedEvents.at(-2));
+  assert.equal(repairedFinish.choices[0].finish_reason, 'tool_calls');
+  await until(async () => {
+    const streams = (await health()).streamRepair;
+    return streams?.repairedFinish >= 1 && streams?.repairedDone >= 1;
+  }, 'real Magpie missing SSE terminal frame');
+  pass('Real Magpie completes a missing SSE terminal frame before Trae');
   for (let start = 0; start < 501; start += 20) {
     const replies = await Promise.all(Array.from({ length: Math.min(20, 501 - start) }, () =>
       send(false, 'fixture/first', { 'x-magpie-session': 'usage-pagination' })));
