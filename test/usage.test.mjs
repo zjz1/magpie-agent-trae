@@ -114,6 +114,29 @@ test('handles empty usage and HTTP errors explicitly', async t => {
     ({ ok: true, json: async () => ({ period: '7d', rows: [] }) }) }), /incomplete response/);
 });
 
+test('manual sync on Trae 3.4.38 reports the live bridge catalog, not a fabricated zero', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-manual-sync-'));
+  fs.writeFileSync(path.join(root, 'product.json'), JSON.stringify({ appVersion: '3.4.38', applicationName: 'trae-cn' }));
+  const server = http.createServer((request, response) => {
+    assert.equal(request.url, '/health');
+    response.end(JSON.stringify({ name: 'magpie-trae', connected: true, models: [{ id: 'group/dev' }], extra: 'hidden' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.close();
+    assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const port = server.address().port;
+  const result = await runCLI(['sync'], { TRAE_APP: root, MAGPIE_TRAE_PORT: String(port) });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { state: 'manual', models: 1, modelIds: ['group/dev'],
+    bridgeConnected: true, endpoint: 'http://127.0.0.1:' + port + '/v1/chat/completions',
+    code: 'trae_version_unsupported', version: '3.4.38' });
+  const offline = await runCLI(['sync'], { TRAE_APP: root, MAGPIE_TRAE_PORT: '0' });
+  assert.equal(JSON.parse(offline.stdout).models, null);
+});
+
 function runCLI(args, env) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['cli.mjs', ...args], { cwd: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),

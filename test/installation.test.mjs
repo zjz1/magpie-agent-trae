@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { installation } from '../installation.mjs';
+import { catalogSupport, installation, manualReason, monitorInstallation } from '../installation.mjs';
 import { resolveTraeLayout } from '../trae-paths.mjs';
 
 test('selects native integration for verified Windows versions at any absolute path', t => {
@@ -33,6 +33,73 @@ test('selects native integration for verified Windows versions at any absolute p
     { platform: 'win32', app, version: '3.4.20', mode: 'native' });
   assert.deepEqual(installation({ ...alternate, platform: 'linux', env: { TRAE_APP: app } }),
     { platform: 'linux', app, version: '3.4.20', mode: 'manual' });
+});
+
+test('3.4.38 version or build labels alone cannot enable managed writes', t => {
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-3438-build-'));
+  t.after(() => fs.rmSync(app, { recursive: true, force: true }));
+  const modules = path.join(app, 'modules/ai-agent');
+  fs.mkdirSync(modules, { recursive: true });
+  const product = { appVersion: '3.4.38', applicationName: 'trae-cn', tronBuildVersion: '2.3.119685' };
+  fs.writeFileSync(path.join(app, 'product.json'), JSON.stringify(product));
+  const inspect = () => installation({ platform: 'win32', env: { TRAE_APP: app } });
+  assert.equal(manualReason(inspect()), 'trae_module_unavailable');
+  fs.writeFileSync(path.join(modules, 'harness.dll'), 'different build');
+  assert.deepEqual(inspect(), { platform: 'win32', app, version: '3.4.38', mode: 'manual', catalogReason: 'trae_module_mismatch' });
+  fs.writeFileSync(path.join(modules, 'ai_agent.dll'), 'unexpected legacy module');
+  assert.equal(inspect().catalogMode, undefined);
+  fs.writeFileSync(path.join(app, 'product.json'), JSON.stringify({ ...product, tronBuildVersion: '2.3.0' }));
+  assert.equal(manualReason(inspect()), 'trae_build_mismatch');
+  assert.equal(catalogSupport(inspect()), 'manual');
+});
+
+test('a late installation is discovered once, then tracked for in-place upgrades', context => {
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-late-install-'));
+  context.after(() => fs.rmSync(app, { recursive: true, force: true }));
+  const product = path.join(app, 'product.json');
+  let elapsed = 0, attempts = 0;
+  const detect = monitorInstallation({ platform: 'win32', mode: 'manual' }, {
+    now: () => elapsed,
+    discover: () => {
+      attempts++;
+      return installation({ platform: 'win32', env: { TRAE_APP: app } });
+    },
+  });
+  elapsed = 59999;
+  assert.equal(manualReason(detect()), 'trae_installation_unavailable');
+  assert.equal(attempts, 0);
+  elapsed = 60000;
+  assert.equal(detect().mode, 'manual');
+  fs.writeFileSync(product, JSON.stringify({ applicationName: 'trae-cn', appVersion: '3.4.36' }));
+  elapsed = 120000;
+  assert.equal(catalogSupport(detect()), 'native');
+  assert.equal(detect().app, app);
+  fs.writeFileSync(product, JSON.stringify({ applicationName: 'trae-cn', appVersion: '3.4.999' }));
+  assert.equal(manualReason(detect()), 'trae_version_unsupported');
+  assert.equal(attempts, 2);
+});
+
+test('Windows PATH fallback never enables native mode from an unverified CLI directory', context => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-cli-layout-'));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bin = path.join(root, 'bin');
+  const app = path.join(root, 'resources/app');
+  fs.mkdirSync(bin);
+  fs.mkdirSync(app, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'trae-cn.cmd'), 'not executed');
+  fs.writeFileSync(path.join(root, 'Trae CN.exe'), 'not executed');
+  const env = { Path: bin };
+  const builds = { '3.4.36': '2.3.119685', '3.4.38': '2.3.119685', '3.4.42': '2.3.122315',
+    '3.4.44': '2.3.124243', '3.4.45': '2.3.125734' };
+  for (const [appVersion, tronBuildVersion] of Object.entries(builds)) {
+    fs.writeFileSync(path.join(app, 'product.json'), JSON.stringify({ appVersion,
+      applicationName: 'trae-cn', tronBuildVersion }));
+    const client = installation({ platform: 'win32', env, queryRegistry: () => '' });
+    assert.equal(client.mode, 'manual');
+    assert.equal(client.app, undefined);
+    assert.equal(client.version, appVersion);
+    assert.equal(client.catalogReason, appVersion === '3.4.36' ? 'trae_path_unverified' : 'trae_module_unavailable');
+  }
 });
 
 test('finds a verified Windows install registered outside the standard path', t => {

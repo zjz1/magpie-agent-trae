@@ -16,8 +16,12 @@ const VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta
 function syncStatus(file) {
   try {
     const s = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return { state: ['synced', 'disconnected', 'pending', 'manual'].includes(s.state) ? s.state : 'unknown',
+    return { state: ['synced', 'disconnected', 'pending', 'manual', 'managed'].includes(s.state) ? s.state : 'unknown',
+      ...(s.state === 'managed' ? Object.fromEntries(['updated', 'disabled', 'restored', 'reassigned']
+        .filter(field => Number.isSafeInteger(s[field])).map(field => [field, s[field]])) : {}),
+      ...(s.state === 'managed' && s.scope === 'single' ? { scope: 'single' } : {}),
       ...(Number.isInteger(s.models) ? { models: s.models } : {}),
+      ...(s.state === 'manual' && typeof s.catalogChanged === 'boolean' ? { catalogChanged: s.catalogChanged } : {}),
       ...(typeof s.code === 'string' && /^[a-z_0-9]+$/.test(s.code) ? { code: s.code } : {}),
       ...(typeof s.updatedAt === 'string' ? { updatedAt: s.updatedAt } : {}),
       ...(/^[a-f0-9]{64}$/.test(s.revision || '') ? { revision: s.revision } : {}),
@@ -344,6 +348,7 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
   let count = 0;
   let rejected = 0, lastRejection = null;
   let received = 0, lastInbound = null;
+  let catalogReads = 0, lastCatalogAt = null, chatReceived = 0;
   const usage = { requests: 0, withUsage: 0, zeroUsage: 0, promptTokens: 0, completionTokens: 0,
     cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, last: null };
   const streamRepair = { inspected: 0, repaired: 0, repairedFinish: 0, repairedDone: 0,
@@ -357,6 +362,9 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
     ...(Number.isFinite(sessionTtlMs) ? { ttlMs: sessionTtlMs } : {}),
     source: sessionSource, writeDelayMs: 50 });
   const server = http.createServer(async (req, res) => {
+    const models = req.url === '/v1/models' || req.url === '/models';
+    const chat = req.url === '/v1/chat/completions';
+    if (chat && req.method === 'POST') chatReceived++;
     if (req.url !== '/health') {
       received++;
       const inbound = { time: new Date().toISOString(), method: req.method, route: req.url?.split('?')[0], status: null };
@@ -379,15 +387,13 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
         sync: nativeSync || catalogMonitor ? syncStatus(path.join(path.dirname(file), 'sync-status.json')) : { state: 'manual' },
         models: c?.models.map(m => ({ id: m.id, name: m.name })) ?? [], requests: count, lastRequest, usage, streamRepair,
         sessions: { ...sessions.diagnostics(), source: sessionSource?.diagnostics?.() || null },
-        received, lastInbound, rejected, lastRejection, ...(error ? { error } : {}) });
+        received, lastInbound, catalogReads, lastCatalogAt, chatReceived, rejected, lastRejection, ...(error ? { error } : {}) });
       return;
     }
     if (req.headers.authorization !== `Bearer ${LOCAL_TOKEN}`) {
       rejected++; lastRejection = { time: new Date().toISOString(), status: 401, code: 'local_auth_invalid' };
       fail(res, 401, 'The Trae local connection value is invalid. Check native model sync status.'); return;
     }
-    const models = req.url === '/v1/models';
-    const chat = req.url === '/v1/chat/completions';
     if (!models && !chat) { fail(res, 404, 'Unknown bridge endpoint.'); return; }
     if ((models && req.method !== 'GET') || (chat && req.method !== 'POST')) {
       fail(res, 405, 'Method not allowed.'); return;
@@ -396,9 +402,15 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
     try { connection = readConnection(file, server.address()?.port ?? port); }
     catch (e) { fail(res, 503, e.message); return; }
     if (models) {
-      json(res, 200, { object: 'list', data: connection.models.map(m => ({ id: m.id, object: 'model', owned_by: 'magpie',
-        name: m.name || m.id, ...(m.context ? { context_length: m.context } : {}),
-        ...(m.output ? { max_output_tokens: m.output } : {}), images: !!m.images, efforts: m.efforts || [] })) });
+      catalogReads++;
+      lastCatalogAt = new Date().toISOString();
+      const data = connection.models.map(model => {
+        const name = typeof model.name === 'string' && model.name.trim() ? model.name : model.id;
+        return { id: model.id, object: 'model', owned_by: 'magpie', name, display_name: name,
+          ...(model.context ? { context_length: model.context } : {}),
+          ...(model.output ? { max_output_tokens: model.output } : {}), images: !!model.images, efforts: model.efforts || [] };
+      });
+      json(res, 200, { object: 'list', data });
       return;
     }
     if (Number(req.headers['content-length']) > maxBodyBytes) { fail(res, 413, 'Request body is too large.'); req.resume(); return; }
@@ -514,19 +526,62 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
 export function startHost(options = {}) {
   const port = options.port ?? DEFAULT_PORT;
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid Trae bridge port.');
-  let bridge, retry, stopped = false, warned = false;
-  const attempt = async () => {
-    if (stopped) return;
-    bridge = createBridge({ ...options, port });
-    try {
-      await bridge.listen();
-      if (stopped) { await bridge.close(); return; }
-      bridge.server.unref();
-    } catch (e) {
-      if (!warned && e.code !== 'EADDRINUSE') { console.error('Trae local bridge could not listen. Check its configured port.'); warned = true; }
-      if (!stopped) { retry = setTimeout(attempt, options.retryMs ?? 2000); retry.unref(); }
-    }
+  const makeBridge = options.createBridge ?? createBridge;
+  const retryMs = options.retryMs ?? 2000;
+  let bridge = null, retry = null, stopped = false, warned = false;
+  let attemptPromise = null, closing = null, stopPromise = null;
+  const release = async candidate => {
+    if (bridge === candidate) bridge = null;
+    if (!candidate) return;
+    try { await candidate.close(); } catch {}
+  };
+  const retryLater = () => {
+    if (stopped || retry || bridge) return;
+    retry = setTimeout(() => { retry = null; attempt(); }, retryMs);
+    retry.unref();
+  };
+  const closed = candidate => {
+    if (bridge !== candidate) return;
+    const done = release(candidate).then(retryLater);
+    closing = done;
+    done.finally(() => { if (closing === done) closing = null; });
+  };
+  const attempt = () => {
+    if (stopped || bridge || attemptPromise) return attemptPromise ?? Promise.resolve();
+    attemptPromise = Promise.resolve().then(async () => {
+      let candidate;
+      try {
+        candidate = makeBridge({ ...options, port });
+        bridge = candidate;
+        await candidate.listen();
+        if (!stopped && candidate.server.listening) {
+          candidate.server.unref();
+          candidate.server.once('close', () => closed(candidate));
+          return;
+        }
+      } catch (error) {
+        if (!warned && error.code !== 'EADDRINUSE') { console.error('Trae local bridge could not listen. Check its configured port.'); warned = true; }
+      }
+      await release(candidate);
+      retryLater();
+    }).finally(() => { attemptPromise = null; });
+    return attemptPromise;
   };
   const ready = attempt();
-  return { ready, stop: async () => { stopped = true; clearTimeout(retry); await bridge?.close(); } };
+  return {
+    ready,
+    listening: () => !stopped && !attemptPromise && !!bridge?.server.listening,
+    stop: () => {
+      stopped = true;
+      if (retry) { clearTimeout(retry); retry = null; }
+      if (!stopPromise) stopPromise = (async () => {
+        if (attemptPromise) await attemptPromise;
+        if (closing) await closing;
+        const current = bridge;
+        bridge = null;
+        if (current) await release(current);
+      })();
+      return stopPromise;
+    },
+  };
 }

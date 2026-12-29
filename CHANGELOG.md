@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.5
+
+- Add experimental updates for existing plugin-created models on Windows Trae CN 3.4.38 (2.3.119685), 3.4.42 (2.3.122315), 3.4.44 (2.3.124243) and 3.4.45 (2.3.125734). These builds require a matching module checksum and manual first-time setup. Local forwarding and token usage do not depend on the catalog build list.
+- Keep `syncExistingModels` and `syncProviderChanges` off by default. Set `syncManagedModelId` to limit updates to one existing model. A missing target never triggers a provider switch or disables an entry in single-model mode.
+- Protect manual edits, verify writes by readback and recover interrupted changes without replaying them. Check the new destination before disabling the old one on consecutive provider switches.
+- Add authenticated model discovery at `/models` and `/v1/models` with display labels. Separate discovery, chat and usage counters in `magpie-trae compat` and distinguish CLI capability from the running bridge.
+- Retry installation discovery and listener startup, recheck the active build and local bridge before writes, and omit account and sign-in paths from catalog messages.
+- Verified local requests and usage on 3.4.45. A separate tool renamed and restored one managed entry; resident automatic writes and persistence after restart remain unverified on a live account.
+
 ## 0.5.4
 
 - Add conservative terminal-frame repair for successful Chat SSE streams. Normal chunks stay byte-for-byte unchanged; when an upstream ends without `finish_reason` or `[DONE]`, the bridge adds only the missing standard terminal event and keeps the original content and ordering.

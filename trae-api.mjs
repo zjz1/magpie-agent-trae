@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { clientDecode } from './vendor/trae-client-codec.mjs';
@@ -28,7 +29,6 @@ export function resolveOrigin(auth) {
     // Only an https trae.cn host is accepted, so the sign-in is never sent to
     // an unexpected origin.
     if (url.protocol !== 'https:' || !/(^|\.)trae\.cn$/i.test(url.hostname)) return ORIGIN;
-    console.log(`Trae session: enterprise tenant ${account.tenant_id}, api ${url.origin}`);
     return url.origin;
   } catch { return ORIGIN; }
 }
@@ -42,7 +42,6 @@ export function resolveOrigin(auth) {
 export function readSession({ home = os.homedir(), roaming = process.env.APPDATA, local = process.env.LOCALAPPDATA,
   platform, app: appOverride } = {}) {
   const layout = resolveTraeLayout({ platform, home, roaming, local, app: appOverride });
-  console.log(`Trae session: reading ${layout.platform} client at ${layout.sessionFile}`);
   const storage = JSON.parse(fs.readFileSync(layout.sessionFile, 'utf8'));
   const raw = storage['iCubeAuthInfo://icube.cloudide'];
   if (typeof raw !== 'string') throw new Error('trae_not_signed_in');
@@ -89,7 +88,7 @@ export class TraeAPI {
     if (!response.ok || (result.code !== undefined && result.code !== 0)) throw new Error(`trae_api_${result.code ?? response.status}`);
     return result;
   }
-  async list() {
+  async list({ strict = false } = {}) {
     const result = await this.call('batch_get_detail_param', { functions: FUNCTIONS, agent_type: '',
       current_config_info: { config_name: '', is_custom_model: false }, mode_type: 0, access_type: 0,
       ab_force_vids: '', ab_autotest_advanced_mode: 0, show_custom_model: true });
@@ -100,13 +99,24 @@ export class TraeAPI {
       for (const info of group.config_info_list || []) {
         for (const detail of info.model_detail_list || []) {
           const c = detail.custom_config;
+          if (strict && c?.custom_model_id != null) {
+            const id = Number(c.custom_model_id);
+            if (!Number.isSafeInteger(id) || id < 1 || String(id) !== String(c.custom_model_id)) {
+              throw new Error('trae_catalog_id_invalid');
+            }
+          }
           if (!c?.custom_model_id) continue;
-          entries.set(String(c.custom_model_id), { id: String(c.custom_model_id), model: detail.model_name,
+          if (strict && typeof c.status !== 'boolean') throw new Error('trae_catalog_status_unknown');
+          const entry = { id: String(c.custom_model_id), model: detail.model_name,
             provider: detail.provider, name: info.display_config?.display_name || info.config_name,
             ak: c.ak, baseURL: c.base_url, status: c.status !== false, config: c,
             detail: { multimodal: !!info.display_config?.multimodal,
               model_hyper_params: { max_tokens: detail.max_tokens, prompt_max_tokens: detail.prompt_max_tokens,
-                thinking_enable: c.thinking_enable, reasoning_param: c.reasoning_param }, max_turn: detail.max_turn || 500 } });
+                thinking_enable: c.thinking_enable, reasoning_param: c.reasoning_param }, max_turn: detail.max_turn || 500 } };
+          if (strict && entries.has(entry.id) && !isDeepStrictEqual(entries.get(entry.id), entry)) {
+            throw new Error('trae_catalog_inconsistent');
+          }
+          entries.set(entry.id, entry);
         }
       }
     }

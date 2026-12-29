@@ -86,8 +86,12 @@ try {
   fs.writeFileSync(path.join(root, '.config/magpie/providers.json'), JSON.stringify({ providers: [{
     id: 'fixture', name: 'Fixture', key: 'fixture-only', chat: `http://127.0.0.1:${fixture.address().port}/v1`, models: ['first', 'second'],
   }] }));
+  env.TRAE_APP = path.join(root, 'fixture-trae');
+  fs.mkdirSync(env.TRAE_APP);
+  fs.writeFileSync(path.join(env.TRAE_APP, 'product.json'), JSON.stringify({ applicationName: 'trae-cn', appVersion: '3.4.99' }));
   await run(['plugin', 'add', plugin]);
-  await run(['plugin', 'options', plugin, JSON.stringify({ port: bridgePort, skipNativeSync: windows })]);
+  await run(['plugin', 'options', plugin, JSON.stringify({ port: bridgePort, syncManagedModelId: 'fixture/first',
+    syncExistingModels: false })]);
   const listed = await run(['ls']); assert.match(listed.stdout, /Trae/);
   pass('Magpie discovers the official Agent descriptor');
   const libraryRoot = path.join(root, '.config/magpie/library');
@@ -131,6 +135,22 @@ try {
   child = spawn(magpie, ['serve'], { cwd: root, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', chunk => { output += chunk; }); child.stderr.on('data', chunk => { output += chunk; });
   await until(async () => (await health()).models?.length === 2, 'resident Bun bridge');
+  await until(async () => (await health()).sync?.code === 'trae_managed_model_scope_requires_opt_in', 'single-model option');
+  assert.equal((await health()).sync.state, 'manual');
+  pass('Magpie passes the model scope to Bun without enabling catalog writes');
+  const verifyDiscovery = async (route, expected) => {
+    const response = await fetch(base + route, { redirect: 'error', signal: AbortSignal.timeout(5000),
+      headers: { authorization: 'Bearer ' + LOCAL_TOKEN } });
+    assert.equal(response.status, 200);
+    const { data } = await response.json();
+    assert.deepEqual(data.map(model => [model.id, model.display_name]), expected.map(model => [model.id, model.name || model.id]));
+  };
+  await verifyDiscovery('/v1/models', connected.models);
+  const discovered = await health();
+  assert.equal(discovered.catalogReads, 1);
+  assert.equal(discovered.chatReceived, 0);
+  assert.equal(discovered.usage.requests, 0);
+  pass('Authenticated model discovery returns native labels without inference or usage');
   let response = await send(false); assert.equal(response.status, 200); assert.match(await response.text(), /accepted-first/);
   pass('Resident Bun host forwards a request through real Magpie to the local provider');
   for (const headers of [{ 'x-magpie-session': 'chat-a' }, { 'x-magpie-conversation': 'chat-b' }, { 'x-session-id': 'chat-a' }]) {
@@ -227,6 +247,8 @@ try {
   }, 'catalog replacement while connected');
   const changed = JSON.parse(fs.readFileSync(control));
   assert.deepEqual(changed.models.map(m => m.id).sort(), ['fixture/first', 'fixture/third']);
+  await verifyDiscovery('/models', changed.models);
+  pass('Trae discovery sees the replacement catalog without a bridge restart');
   response = await send(false, 'fixture/second'); assert.equal(response.status, 404); await response.text();
   response = await send(false, 'fixture/third'); assert.equal(response.status, 200); assert.match(await response.text(), /accepted-third/);
   pass('Real Magpie model addition and removal update the connected Agent and resident bridge without restart');
@@ -247,7 +269,7 @@ try {
   const report = { time: new Date().toISOString(), magpie: (await run(['version'])).stdout.trim(), checks,
     fixtureRequests: records, controlRestored: true, isolatedHome: true };
   fs.mkdirSync(path.join(repo, 'artifacts'), { recursive: true });
-  fs.writeFileSync(path.join(repo, 'artifacts/magpie-acceptance.json'), JSON.stringify(report, null, 2));
+  fs.writeFileSync(path.join(repo, 'artifacts', path.basename(process.env.MAGPIE_TEST_REPORT || 'magpie-acceptance.json')), JSON.stringify(report, null, 2));
 } catch (e) {
   console.error(output.slice(-4500)); throw e;
 } finally {

@@ -1,5 +1,5 @@
 import { startHost } from './bridge.mjs';
-import { installation } from './installation.mjs';
+import { installation, monitorInstallation } from './installation.mjs';
 import { startModelSync } from './sync.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -12,17 +12,24 @@ export default async function TraeLocalBridge(_input, options = {}) {
     const catalogMonitor = !options.skipNativeSync;
     const client = options.skipNativeSync ? null : installation();
     const nativeSync = client?.mode === 'native';
+    const detectClient = catalogMonitor ? monitorInstallation(client) : null;
     const host = startHost({ port, nativeSync, catalogMonitor, includeUsage: options.includeUsage !== false,
       sessionAttribution: options.sessionAttribution !== false,
       traeSessionSource: options.traeSessionSource !== false });
-    const sync = catalogMonitor ? startModelSync({
-      port, app: client?.app, nativeSync, client,
-    }) : null;
-    globalThis[instance] = { host, sync };
+    const runtime = { host, sync: null };
+    globalThis[instance] = runtime;
     await host.ready;
-    if (nativeSync) process.once('exit', () => {
+    runtime.sync = catalogMonitor ? startModelSync({
+      port, app: client.app, nativeSync: !!detectClient, client, detectClient,
+      bridgeListening: host.listening, syncExistingModels: options.syncExistingModels === true,
+      syncProviderChanges: options.syncProviderChanges === true,
+      syncManagedModelId: options.syncManagedModelId,
+    }) : null;
+    if (detectClient && (options.syncManagedModelId === undefined || options.syncManagedModelId === '')) process.once('exit', () => {
+      const current = detectClient();
+      if (current.mode !== 'native' || !current.app) return;
       const script = fileURLToPath(new URL('./restore.mjs', import.meta.url));
-      const worker = spawn(process.execPath, [script, String(port), client.app],
+      const worker = spawn(process.execPath, [script, String(port), current.app],
         { windowsHide: true, detached: true, stdio: 'ignore', env: process.env });
       worker.unref();
     });

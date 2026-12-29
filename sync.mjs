@@ -8,10 +8,11 @@ import { TraeAPI, readSession, ORIGIN } from './trae-api.mjs';
 import { decodeCredential, encodeCredential, localCredential, readNativeCredentialProfile,
   verifyCredentialProfileAgainstCatalog } from './trae-local-token.mjs';
 import { LOCAL_TOKEN } from './bridge.mjs';
+import { manualReason, supportsManagedCatalog } from './installation.mjs';
+import { catalogFields, confirmManagedChanges, MANAGED_SUFFIX, ownedModel, preservedFields,
+  reconcileManagedCatalog, updateManaged } from './managed-catalog.mjs';
 
 const CREDENTIAL_FORMAT = 2; // Both AK and empty SK use native envelopes.
-const MANAGED_SUFFIX = ' · Magpie';
-const MANAGED_NAME_LENGTH = 64;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
 export function syncPaths(home = os.homedir()) {
@@ -49,16 +50,9 @@ function lock(file) {
 
 export function modelRequest(model, endpoint, ak) {
   if (typeof ak !== 'string' || !ak) throw new Error('trae_credential_required');
-  const levels = [...new Set(model.efforts || [])].filter(v => typeof v === 'string' && v !== 'default');
-  const params = { thinking_enable: levels.length ? 1 : 0 };
-  if (model.context > 0) params.prompt_max_tokens = model.context;
-  if (model.output > 0) params.max_tokens = model.output;
-  if (levels.length) params.reasoning_param = { parameter: 'reasoning_effort', values: ['default', ...levels] };
-  const baseName = String(model.name || model.id || '').slice(0, MANAGED_NAME_LENGTH - MANAGED_SUFFIX.length);
   return { ak, provider: 'custom_openai_compatible', model_name: model.id,
     is_custom: true, auth_type: 0, region: '', sk: '', base_url: endpoint, custom_model_type: '',
-    config_detail: { multimodal: !!model.images, model_hyper_params: params, max_turn: 500 },
-    display_name: `${baseName}${MANAGED_SUFFIX}` };
+    ...catalogFields(model) };
 }
 
 function configurationFingerprint(entry) {
@@ -104,6 +98,7 @@ function hydrateManagedSnapshot(managed, entry) {
   managed.last = serializeFingerprint(snapshot.configuration, snapshot.credential);
 }
 function setManagedSnapshot(managed, entry) {
+  if (entry.status === true) delete managed.catalogDisabled;
   managed.lastConfig = configurationFingerprint(entry);
   managed.lastCredential = credentialDigest(entry.ak);
   managed.last = serializeFingerprint(managed.lastConfig, managed.lastCredential);
@@ -146,6 +141,35 @@ function originalRequest(entry) {
     custom_model_type: entry.config.custom_model_type || '', config_detail: entry.detail, display_name: entry.name };
 }
 
+function confirmNativeChange(state, entries, endpoint) {
+  const { kind, model, request, before, body, credentialFormat, release } = state.pending;
+  const adding = kind === 'add';
+  const expected = adding ? request : body;
+  const records = Object.values(state.entries ?? {});
+  const invalid = () => { throw new Error('trae_native_change_unconfirmed'); };
+  if (state.version !== 2 || !state.entries || Array.isArray(state.entries) ||
+      !['add', 'update'].includes(kind) || release || credentialFormat !== CREDENTIAL_FORMAT ||
+      typeof model !== 'string' || !model.trim() || Object.hasOwn(Object.prototype, model) ||
+      expected?.model_name !== model || expected.provider !== 'custom_openai_compatible' || expected.base_url !== endpoint ||
+      !isManagedDisplayName(expected.display_name) || !expected.config_detail) invalid();
+  const candidates = entries.filter(item => item.model === model || item.name === expected.display_name);
+  const current = candidates[0];
+  if (candidates.length !== 1 || !current.detail || !current.ak ||
+      !desiredMatches(current, adding ? request : { ...body, ak: before?.ak })) invalid();
+  const managed = state.entries[model];
+  if (adding) {
+    if (Object.hasOwn(state.entries, model) || records.some(item => item?.id === current.id) ||
+        !Number.isSafeInteger(Number(current.id)) || Number(current.id) < 1 || String(Number(current.id)) !== current.id) invalid();
+  } else if (managed?.credentialFormat !== CREDENTIAL_FORMAT || body.action !== 'update' || body.status !== true ||
+      Object.hasOwn(body, 'ak') || String(body.id) !== managed.id || current.id !== managed.id ||
+      !ownedModel(before, managed, model, endpoint, credentialDigest) || configurationFingerprint(before) !== managed.lastConfig ||
+      preservedFields(before) !== preservedFields(current)) invalid();
+  const snapshot = adding ? { id: current.id, created: true, credentialFormat } : { ...managed };
+  setManagedSnapshot(snapshot, current);
+  state.entries[model] = snapshot;
+  state.pending = null;
+}
+
 export function desiredRevision(control) {
   const models = Array.isArray(control?.models) ? control.models : [];
   const normalized = models.map(model => ({
@@ -173,7 +197,7 @@ function isTransientWriteError(error) {
   return /timeout|timed out|socket hang up|fetch failed/i.test(message);
 }
 
-function createWriteScheduler({ api, writeDelayMs = 250, retryBaseMs = 250, retryMaxMs = 2000,
+function createWriteScheduler({ api, beforeWrite, writeDelayMs = 250, retryBaseMs = 250, retryMaxMs = 2000,
   maxWriteAttempts = 3, sleepImpl = delay }) {
   for (const [name, value] of Object.entries({ writeDelayMs, retryBaseMs, retryMaxMs })) {
     if (!Number.isFinite(value) || value < 0) throw new Error(`Invalid ${name}.`);
@@ -182,9 +206,11 @@ function createWriteScheduler({ api, writeDelayMs = 250, retryBaseMs = 250, retr
   let writes = 0;
   const wait = async milliseconds => { if (milliseconds > 0) await sleepImpl(milliseconds); };
   return {
-    async call(method, body, reconcile) {
+    async call(method, body, reconcile, journal) {
       for (let attempt = 1; attempt <= maxWriteAttempts; attempt++) {
         await wait(writes > 0 ? writeDelayMs : 0);
+        beforeWrite?.();
+        if (attempt === 1) journal?.();
         writes++;
         try { return await api.call(method, body); }
         catch (error) {
@@ -193,7 +219,7 @@ function createWriteScheduler({ api, writeDelayMs = 250, retryBaseMs = 250, retr
           if (reconcile) {
             try {
               if (await reconcile()) return { code: 0, recovered: true };
-              retry = true;
+              retry = method !== 'add_custom_model' || error.message === 'trae_api_429';
             } catch {
               // Adding is not idempotent. If the catalog cannot be read back,
               // keep the pending journal for the next reconciliation.
@@ -209,27 +235,145 @@ function createWriteScheduler({ api, writeDelayMs = 250, retryBaseMs = 250, retr
   };
 }
 
+const PROBE_NAME = /^Magpie probe [a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12} · Magpie$/;
+
+export async function probeManagedModel({ paths = syncPaths(), detectClient, apiFactory, model, port = 3498,
+  action = 'check', sleepImpl = delay }) {
+  if (!['check', 'rename', 'restore', 'confirm-original'].includes(action) || typeof model !== 'string' || !model.trim() ||
+    !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('trae_probe_invalid_arguments');
+  const unlock = lock(paths.lock);
+  try {
+    const client = detectClient();
+    if (!supportsManagedCatalog(client) || !client.app) {
+      throw new Error('trae_probe_build_required');
+    }
+    const marker = paths.state + '.probe';
+    const pending = read(marker, null);
+    const state = read(paths.state, null);
+    if (state?.version !== 2 || !state.entries || state.pending || !Object.hasOwn(state.entries, model) ||
+      Object.values(state.entries).some(item => item?.catalogUpdate)) throw new Error('trae_probe_journal_required');
+    const managed = state.entries[model];
+    if (managed?.created !== true || !managed.lastConfig || !managed.lastCredential || managed.catalogDisabled) {
+      throw new Error('trae_probe_journal_required');
+    }
+    if ((pending && (pending.model !== model || pending.id !== managed.id || action === 'rename' ||
+      !['rename', 'restore'].includes(pending.action) || typeof pending.name !== 'string' || !PROBE_NAME.test(pending.name))) ||
+      (!pending && ['restore', 'confirm-original'].includes(action))) throw new Error('trae_probe_state_conflict');
+    const api = await apiFactory(client);
+    if (!state.account || api.session.account !== state.account || state.origin !== (api.session.origin || ORIGIN) ||
+      state.tenant !== (api.session.tenant || '')) throw new Error('trae_journal_scope_changed');
+    const endpoint = `http://127.0.0.1:${port}/v1/chat/completions`;
+    const owns = item => ownedModel(item, managed, model, endpoint, credentialDigest) && item.status === true;
+    const entries = await api.list({ strict: true });
+    const found = entries.filter(item => item.id === managed.id);
+    const entry = found[0];
+    if (found.length !== 1 || !owns(entry)) throw new Error('trae_managed_identity_changed');
+    if (!pending && entries.some(item => item.id !== managed.id && item.model === model)) {
+      throw new Error('trae_managed_target_conflict');
+    }
+    const original = JSON.parse(managed.lastConfig);
+    if (!original.name?.endsWith(MANAGED_SUFFIX)) throw new Error('trae_probe_journal_required');
+    if (!pending && entries.some(item => item.id !== managed.id && item.name === original.name)) {
+      throw new Error('duplicate_display_name');
+    }
+    const unchanged = configurationFingerprint(entry) === managed.lastConfig;
+    const testName = pending?.name ?? 'Magpie probe ' + randomUUID() + MANAGED_SUFFIX;
+    if (configurationFingerprint({ ...entry, name: original.name }) !== managed.lastConfig ||
+      (!unchanged && (!pending || entry.name !== testName)) ||
+      (pending && pending.preserved !== preservedFields(entry))) throw new Error('trae_probe_entry_changed');
+    const others = list => createHash('sha256').update(JSON.stringify(list.filter(item => item.id !== managed.id)
+      .map(item => [item.id, item.provider, fingerprint(item), preservedFields(item)]).sort())).digest('hex');
+    const baseline = others(entries);
+    if (action === 'check') return { state: unchanged ? 'original' : 'renamed', pending: !!pending,
+      ...(!unchanged ? { probeName: testName } : {}),
+      otherModelsUnchanged: pending ? pending.baseline === baseline : null };
+    if (action === 'confirm-original' && !unchanged) throw new Error('trae_probe_entry_changed');
+    if (pending && unchanged) {
+      if (pending.action !== 'restore' && action !== 'confirm-original') throw new Error('trae_probe_restore_unconfirmed');
+      fs.unlinkSync(marker);
+      return { state: 'restored', otherModelsUnchanged: pending.baseline === baseline };
+    }
+    if (pending?.action === 'restore') throw new Error('trae_probe_restore_unconfirmed');
+    const name = pending ? original.name : testName;
+    if (entries.some(item => item.name === name)) throw new Error('duplicate_display_name');
+    const beforeWrite = () => {
+      if (!isDeepStrictEqual(client, detectClient()) || !isDeepStrictEqual(state, read(paths.state, null)) ||
+        !isDeepStrictEqual(pending, read(marker, null))) throw new Error('trae_probe_state_conflict');
+    };
+    const writeScheduler = createWriteScheduler({ api, beforeWrite, maxWriteAttempts: 1 });
+    const fields = { display_name: name, status: true, config_detail: JSON.parse(JSON.stringify(entry.detail)) };
+    const { entries: after } = await updateManaged({ entry, fields, owns, api, writeScheduler,
+      wait: () => sleepImpl(200), journal: () => write(marker, { model, id: managed.id, name: testName,
+        preserved: preservedFields(entry), baseline: pending?.baseline ?? baseline, action }) });
+    const otherModelsUnchanged = others(after) === (pending?.baseline ?? baseline);
+    if (pending) fs.unlinkSync(marker);
+    return pending ? { state: 'restored', otherModelsUnchanged } : { state: 'renamed', probeName: testName, otherModelsUnchanged };
+  } finally { unlock(); }
+}
+
 // Only this plugin's endpoint and IDs are managed. The vendor remains the
 // source of truth; nothing is injected into Trae's SQLite cache.
 export async function syncModels({ paths = syncPaths(), app, apiFactory, credentialFactory, profileFactory, port = 3498,
+  managedOnly = false, syncProviderChanges = false, managedModelId = '', client, beforeWrite,
   writeDelayMs = 250, retryBaseMs = 250, retryMaxMs = 2000, maxWriteAttempts = 3, refreshDelayMs = 200,
   sleepImpl = delay } = {}) {
   const unlock = lock(paths.lock);
   try {
+    if (fs.existsSync(paths.state + '.probe')) throw new Error('trae_probe_pending');
+    if (managedOnly && !supportsManagedCatalog(client)) throw new Error('trae_managed_build_required');
     const control = read(paths.control, null);
     const connected = control?.version === 2 && typeof control.gatewayKey === 'string' && !!control.gatewayKey && Array.isArray(control.models);
+    if (!connected && control && ['gatewayKey', 'models', 'baseURL'].some(field => Object.hasOwn(control, field))) {
+      throw new Error('trae_connection_incomplete');
+    }
+    if (connected) {
+      const ids = control.models.map(model => model?.id);
+      if (ids.some(id => typeof id !== 'string' || !id.trim() || Object.hasOwn(Object.prototype, id))) {
+        throw new Error('trae_invalid_model_id');
+      }
+      if (new Set(ids).size !== ids.length) throw new Error('trae_duplicate_model_id');
+    }
     let state = read(paths.state, null);
+    const pendingManaged = Object.values(state?.entries ?? {}).some(entry => entry?.catalogUpdate);
+    if (managedModelId !== '') {
+      let reason = scopeError(managedModelId, managedOnly);
+      if (!reason && connected && !control.models.some(model => model.id === managedModelId)) {
+        reason = 'trae_scoped_model_missing';
+      }
+      if (!reason && (state?.pending || Object.entries(state?.entries ?? {}).some(([model, record]) => {
+        const change = record?.catalogUpdate;
+        return change && (model !== managedModelId || change.model_name !== undefined || change.status !== true);
+      }))) reason = 'trae_scoped_journal_pending';
+      if (reason) {
+        const result = manualSyncStatus(client, control, null, reason);
+        write(paths.status, result);
+        return result;
+      }
+    }
+    if (!managedOnly && pendingManaged && (!connected || client?.mode !== 'native' || !beforeWrite)) {
+      throw new Error('trae_managed_update_unconfirmed');
+    }
+    const hasManaged = state?.pending?.kind === 'add' || Object.values(state?.entries ?? {}).some(entry => entry?.created === true);
+    if (managedOnly && (!connected || !hasManaged)) {
+      const result = { state: connected ? 'manual' : 'disconnected', version: client.version,
+        code: connected ? 'trae_managed_catalog_required' : 'trae_disconnected',
+        models: connected ? control.models.length : 0, updatedAt: new Date().toISOString() };
+      write(paths.status, result);
+      return result;
+    }
     if (!connected && !state) return { state: 'disconnected', models: 0 };
+    if (managedOnly && !beforeWrite) throw new Error('trae_managed_monitor_required');
     const injected = !!(apiFactory || credentialFactory);
     let profile = profileFactory ? profileFactory() : null;
     const getProfile = () => profile ||= readNativeCredentialProfile({ app });
-    if (connected && !profile && app && !injected) profile = getProfile();
+    if (!managedOnly && connected && !profile && app && !injected) profile = getProfile();
     apiFactory ||= () => new TraeAPI(readSession({ app }), {
       encodeEmptySecret: () => encodeCredential('', getProfile()),
     });
     credentialFactory ||= file => localCredential(file, { profile: getProfile() });
     const api = await apiFactory();
-    const writeScheduler = createWriteScheduler({ api, writeDelayMs, retryBaseMs, retryMaxMs, maxWriteAttempts, sleepImpl });
+    const writeScheduler = createWriteScheduler({ api, beforeWrite, writeDelayMs, retryBaseMs, retryMaxMs,
+      maxWriteAttempts: managedOnly ? 1 : maxWriteAttempts, sleepImpl });
     if (state && state.account !== api.session.account) throw new Error('trae_account_changed');
     const origin = api.session.origin || ORIGIN;
     const tenant = api.session.tenant || '';
@@ -244,8 +388,37 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
         throw new Error('trae_journal_scope_changed');
       }
     }
-    let remote = await api.list();
-    if (connected && profile && !profile.verified) verifyCredentialProfileAgainstCatalog(profile, remote);
+    const endpoint = `http://127.0.0.1:${port}/v1/chat/completions`;
+    if (managedOnly || pendingManaged) {
+      if (!state.account || unrecordedOrigin || unrecordedTenant || state.origin !== origin || state.tenant !== tenant) {
+        throw new Error('trae_journal_scope_changed');
+      }
+    }
+    const listCatalog = () => api.list({ strict: true });
+    let remote = await listCatalog();
+    if (!managedOnly && connected && profile && !profile.verified) verifyCredentialProfileAgainstCatalog(profile, remote);
+    if (pendingManaged || (managedOnly && state.pending)) {
+      if (pendingManaged) {
+        confirmManagedChanges({ state, entries: remote, endpoint, credentialDigest, setManagedSnapshot });
+      } else {
+        confirmNativeChange(state, remote, endpoint);
+      }
+      beforeWrite();
+      write(paths.state, state);
+    }
+    if (managedOnly) {
+      const summary = await reconcileManagedCatalog({ state, models: control.models, endpoint, api, entries: remote, writeScheduler,
+        syncProviderChanges: syncProviderChanges === true,
+        managedModelId,
+        configurationFingerprint, credentialDigest, setManagedSnapshot, save: () => write(paths.state, state),
+        wait: () => sleepImpl(refreshDelayMs) });
+      beforeWrite?.();
+      const result = { ...summary, version: client.version, models: control.models.length,
+        ...(managedModelId ? { scope: 'single' } : { desiredRevision: desiredRevision(control) }),
+        updatedAt: new Date().toISOString() };
+      write(paths.status, result);
+      return result;
+    }
     state ||= { version: 2, account: api.session.account, entries: {}, pending: null };
     if (unrecordedOrigin && originChanged) {
       // Main-era journals assumed the default origin. Do not replay pending work across origins.
@@ -266,7 +439,6 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
     }
     if (!state.pending || unrecordedOrigin || unrecordedTenant) write(paths.state, state);
     if (unrecordedOrigin && originChanged) console.log('Trae model sync: migrated journal from an unrecorded scope');
-    const endpoint = `http://127.0.0.1:${port}/v1/chat/completions`;
     const ak = connected ? await credentialFactory(paths.credential) : undefined;
     const desired = connected ? control.models.map(m => modelRequest(m, endpoint, ak)) : [];
     const active = new Set(desired.map(r => r.model_name));
@@ -274,12 +446,12 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
     const save = () => write(paths.state, state);
     const refresh = async (verified = () => true) => {
       for (let attempt = 0; attempt < 6; attempt++) {
-        remote = await api.list();
+        remote = await listCatalog();
         if (verified(remote)) return;
         if (attempt < 5) await sleepImpl(refreshDelayMs);
       }
     };
-    const modelRemoved = async id => !(await api.list()).some(e => e.id === id);
+    const modelRemoved = async id => !(await listCatalog()).some(e => e.id === id);
     const remove = async (model, entry) => {
       state.pending = { kind: 'delete', model, before: entry }; save();
       await writeScheduler.call('update_custom_model', { action: 'delete', id: Number(entry.id) }, () => modelRemoved(entry.id));
@@ -288,16 +460,21 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
       delete state.entries[model]; state.pending = null; save();
     };
 
-    // Recover a response lost after a successful create using its exact tuple.
+    const createdEntry = (list, request) => {
+      const found = list.filter(entry => matching(entry, request));
+      if (found.length > 1) throw new Error('ambiguous_managed_model');
+      if (found.length && !desiredMatches(found[0], request)) throw new Error('trae_model_create_conflict');
+      return found[0];
+    };
+
     if (state.pending?.kind === 'add') {
       const pending = state.pending;
-      const found = remote.filter(e => matching(e, pending.request) && e.name === pending.request.display_name);
-      if (found.length > 1) throw new Error('ambiguous_managed_model');
-      if (found.length) {
-        const managed = { id: found[0].id, created: true, credentialFormat: pending.credentialFormat };
-        setManagedSnapshot(managed, found[0]);
-        state.entries[pending.model] = managed;
-      }
+      if (!createdEntry(remote, pending.request)) await refresh(list => createdEntry(list, pending.request));
+      const found = createdEntry(remote, pending.request);
+      if (!found) throw new Error('trae_model_create_unverified');
+      const managed = { id: found.id, created: true, credentialFormat: pending.credentialFormat };
+      setManagedSnapshot(managed, found);
+      state.entries[pending.model] = managed;
       state.pending = null; save();
     }
     if (state.pending?.kind === 'update') {
@@ -315,7 +492,7 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
       // even when the visible metadata already matches; the write is idempotent.
       if (!applied || pending.credentialFormat === CREDENTIAL_FORMAT) {
         await writeScheduler.call('update_custom_model', expected, async () =>
-          (await api.list()).some(e => e.id === entry.id && desiredMatches(e, target, expected.status)));
+          (await listCatalog()).some(e => e.id === entry.id && desiredMatches(e, target, expected.status)));
         await refresh(list => list.some(e => e.id === entry.id && desiredMatches(e, target, expected.status)));
       }
       const current = remote.find(e => e.id === entry.id);
@@ -332,7 +509,9 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
       const entry = remote.find(e => e.id === pending.before.id);
       if (entry) {
         if (!matchesPendingBefore(entry, pending.before, { profile })) throw new Error('trae_pending_model_edited');
-        await remove(pending.model, entry);
+        if (active.has(pending.model)) {
+          state.pending = null; save();
+        } else await remove(pending.model, entry);
       } else {
         delete state.entries[pending.model]; state.pending = null; save();
       }
@@ -358,11 +537,20 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
             warnings.push({ model: request.model_name, code: 'duplicate_display_name' });
             continue;
           }
-          state.pending = { kind: 'add', model: request.model_name, request, credentialFormat: CREDENTIAL_FORMAT }; save();
-          await writeScheduler.call('add_custom_model', request, async () =>
-            (await api.list()).some(e => matching(e, request) && e.name === request.display_name));
-          await refresh(list => list.some(e => matching(e, request) && e.name === request.display_name));
-          entry = remote.find(e => matching(e, request) && e.name === request.display_name);
+          try {
+            await writeScheduler.call('add_custom_model', request, async () => createdEntry(await listCatalog(), request), () => {
+              state.pending = { kind: 'add', model: request.model_name, request, credentialFormat: CREDENTIAL_FORMAT };
+              save();
+            });
+          } catch (error) {
+            if (/^trae_api_(400|401|403|404|422|429)$/.test(error.message)) {
+              state.pending = null;
+              save();
+            }
+            throw error;
+          }
+          await refresh(list => createdEntry(list, request));
+          entry = createdEntry(remote, request);
           if (!entry) throw new Error('trae_model_create_unverified');
           managed = { id: entry.id, created: true, credentialFormat: CREDENTIAL_FORMAT };
           setManagedSnapshot(managed, entry);
@@ -377,7 +565,7 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
         const body = updateBody(entry, request);
         state.pending = { kind: 'update', model: request.model_name, before: entry, body, credentialFormat: CREDENTIAL_FORMAT }; save();
         await writeScheduler.call('update_custom_model', body, async () =>
-          (await api.list()).some(e => e.id === managed.id && desiredMatches(e, request)));
+          (await listCatalog()).some(e => e.id === managed.id && desiredMatches(e, request)));
         await refresh(list => list.some(e => e.id === managed.id && desiredMatches(e, request)));
         entry = remote.find(e => e.id === managed.id);
         if (!entry || !desiredMatches(entry, request)) throw new Error('trae_model_update_unverified');
@@ -400,7 +588,7 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
         const body = updateBody(entry, request, status);
         state.pending = { kind: 'update', model, before: entry, body, release: true }; save();
         await writeScheduler.call('update_custom_model', body, async () =>
-          (await api.list()).some(e => e.id === managed.id && desiredMatches(e, request, status)));
+          (await listCatalog()).some(e => e.id === managed.id && desiredMatches(e, request, status)));
         await refresh(list => list.some(e => e.id === managed.id && desiredMatches(e, request, status)));
         const after = remote.find(e => e.id === managed.id);
         if (!after || !desiredMatches(after, request, status)) throw new Error('trae_model_restore_unverified');
@@ -408,6 +596,7 @@ export async function syncModels({ paths = syncPaths(), app, apiFactory, credent
       delete state.entries[model]; state.pending = null; save();
     }
     // Keep the catalog revision available in bridge status without exposing credentials.
+    beforeWrite?.();
     const revision = createHash('sha256').update(JSON.stringify(remote.map(e => [e.id, fingerprint(e)]).sort())).digest('hex');
     const result = { state: connected ? 'synced' : 'disconnected', models: desired.length, warnings, revision,
       desiredRevision: desiredRevision(control), ...(profile?.trust ? { trust: profile.trust } : {}), updatedAt: new Date().toISOString() };
@@ -455,6 +644,7 @@ function journalReferences(state) {
   for (const [model, managed] of Object.entries(state?.entries || {})) {
     if (managed?.id != null) ids.add(String(managed.id));
     models.add(String(model));
+    if (managed?.catalogUpdate?.model_name) models.add(managed.catalogUpdate.model_name);
   }
   const pending = state?.pending;
   if (pending) {
@@ -479,6 +669,7 @@ async function waitForCatalog({ api, predicate, attempts = 6, delayMs = 200, sle
 export async function cleanupModels({ paths = syncPaths(), app, apiFactory, apply = false, fetchImpl = fetch,
   writeDelayMs = 250, retryBaseMs = 250, retryMaxMs = 2000, maxWriteAttempts = 3, refreshDelayMs = 200,
   sleepImpl = delay } = {}) {
+  if (apply && fs.existsSync(paths.state + '.probe')) throw new Error('trae_probe_pending');
   const control = read(paths.control, null);
   const state = read(paths.state, { version: 2, account: null, entries: {}, pending: null });
   if (!state || typeof state !== 'object' || !state.entries || typeof state.entries !== 'object') {
@@ -552,38 +743,99 @@ export async function cleanupModels({ paths = syncPaths(), app, apiFactory, appl
   return { state: 'cleaned', ...base, deleted: verifiedDeleted, attempted, remaining: [] };
 }
 
+function scopeError(model, managedOnly) {
+  if (model === '') return null;
+  if (typeof model !== 'string' || !/^[^/\s]+\/[^/\s]+(?:\/[^/\s]+)*$/u.test(model) || model.startsWith('group/')) {
+    return 'trae_managed_model_id_invalid';
+  }
+  return managedOnly ? null : 'trae_managed_model_scope_requires_opt_in';
+}
+
+function manualSyncStatus(client, control, previous, code) {
+  const desired = desiredRevision(control);
+  const baseline = ['synced', 'managed'].includes(previous?.state) && !previous.warnings?.length
+    ? previous.desiredRevision : previous?.lastSyncedRevision;
+  return {
+    state: 'manual', models: Array.isArray(control?.models) ? control.models.length : 0,
+    version: client?.version ?? null, desiredRevision: desired,
+    code: code ?? manualReason(client),
+    ...(/^[a-f0-9]{64}$/.test(baseline ?? '') ? { lastSyncedRevision: baseline, catalogChanged: baseline !== desired } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 export function startModelSync(options = {}) {
-  let busy = null, stopped = false, last = '', previous = '', checked = 0;
+  let busy = null, rerun = false, stopped = false, last = '', previous = '', checked = 0;
   let watcher, debounce;
   const paths = options.paths || syncPaths();
-  const native = options.nativeSync !== false;
+  let previousClient = null;
+  const detect = options.detectClient ?? (() => options.client);
+  const listening = options.bridgeListening ?? (() => true);
+  const clientState = client => [client?.app, client?.version, client?.mode, client?.catalogMode, client?.trust, client?.catalogReason];
+  const manual = (client, control, code) => {
+    let prior;
+    try { prior = read(paths.status, null); } catch { prior = null; }
+    const result = manualSyncStatus(client, control, prior, code);
+    write(paths.status, result);
+    return result;
+  };
   const readControl = () => {
     try { const content = fs.readFileSync(paths.control, 'utf8'); return { content, control: JSON.parse(content) }; }
     catch { return { content: '', control: null }; }
   };
-  // The background sync reduces every error to a short code for the status
-  // file. The real reason is logged here too, or a path-bearing failure such
-  // as ENOENT would read as nothing but trae_sync_failed.
+  const reconcile = async () => {
+    const { content, control } = readControl();
+    const client = detect();
+    const managedOnly = supportsManagedCatalog(client) &&
+      options.syncExistingModels === true && typeof options.bridgeListening === 'function';
+    const scopedSync = options.syncManagedModelId === undefined ? '' : options.syncManagedModelId;
+    const scopeReason = scopeError(scopedSync, managedOnly);
+    const native = options.nativeSync !== false && (managedOnly || client?.mode === 'native');
+    const expected = clientState(client);
+    const currentClient = [...expected, listening()];
+    if (content === previous && isDeepStrictEqual(currentClient, previousClient) && Date.now() - checked < 60000) return;
+    checked = Date.now();
+    const beforeWrite = () => {
+      if (stopped) throw new Error('trae_sync_stopped');
+      if (control?.gatewayKey && !listening()) throw new Error('trae_bridge_not_listening');
+      if (!isDeepStrictEqual(clientState(detect()), expected)) throw new Error('trae_installation_changed');
+      if (readControl().content !== content) throw new Error('trae_catalog_changed');
+    };
+    try {
+      if (scopeReason || !native) manual(client, control, scopeReason ?? undefined);
+      else {
+        beforeWrite();
+        await syncModels({ ...options, paths, client, app: client?.app ?? options.app, managedOnly,
+          managedModelId: scopedSync, beforeWrite });
+      }
+      last = '';
+    } catch (error) {
+      if (stopped || error.message === 'sync_busy') return;
+      const code = publicErrorCode(error);
+      if (['trae_credential_version_unsupported', 'trae_credential_build_unsupported',
+        'trae_credential_layout_unsupported'].includes(code)) {
+        manual(detect(), control, code === 'trae_credential_version_unsupported' ? 'trae_version_unsupported' : code);
+      } else {
+        if (code !== last) console.error('Trae model sync: ' + code);
+        last = code;
+        previousClient = null;
+        write(paths.status, { state: 'pending', code, version: client?.version, updatedAt: new Date().toISOString() });
+        if (code === 'trae_installation_changed' || code === 'trae_catalog_changed') return;
+      }
+    }
+    previous = content;
+    previousClient = currentClient;
+  };
   const tick = () => {
     if (stopped) return;
-    if (busy) return busy.then(() => stopped ? undefined : tick());
-    const { content, control } = readControl();
-    if (content === previous && Date.now() - checked < 60000) return;
-    checked = Date.now();
-    const work = native ? syncModels({ ...options, paths }) : Promise.resolve({
-      state: 'manual', models: Array.isArray(control?.models) ? control.models.length : 0,
-      desiredRevision: desiredRevision(control), version: options.client?.version || null,
-      code: options.client?.version ? 'trae_version_unsupported' : 'trae_installation_unavailable',
-      updatedAt: new Date().toISOString(),
-    }).then(result => { write(paths.status, result); return result; });
-    busy = work.then(() => { last = ''; previous = content; }).catch(e => {
-      if (e.message === 'sync_busy') return;
-      const code = /^[a-z_0-9]+$/.test(e.message) ? e.message : 'trae_sync_failed';
-      if (code !== last) { console.error(`Trae model sync: ${code}${code === e.message ? '' : ` (${e.message})`}`); last = code; }
-      try { write(paths.status, { state: 'pending', code, updatedAt: new Date().toISOString() }); } catch { /* Leave recoverable state alone. */ }
-    }).finally(() => {
-      busy = null;
-    });
+    if (busy) { rerun = true; return busy; }
+    busy = (async () => {
+      do {
+        rerun = false;
+        try { await reconcile(); }
+        catch (error) { console.error('Trae model sync: ' + publicErrorCode(error)); }
+      } while (rerun && !stopped);
+    })().finally(() => { busy = null; });
     return busy;
   };
   try {

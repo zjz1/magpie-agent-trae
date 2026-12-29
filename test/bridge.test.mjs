@@ -8,6 +8,8 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createBridge, startHost, LOCAL_TOKEN } from '../bridge.mjs';
 import { agent, connect } from '../trae.agent.js';
+import { monitorInstallation } from '../installation.mjs';
+import { startModelSync } from '../sync.mjs';
 
 async function fixture(t, respond, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-bridge-test-'));
@@ -25,7 +27,7 @@ async function fixture(t, respond, options = {}) {
   const write = patch => fs.writeFileSync(file, JSON.stringify({ version: 2, baseURL, gatewayKey: 'fixture-private',
     models: [{ id: 'fixture/first', name: 'First', context: 128000 }, { id: 'fixture/second', name: 'Second' }, { id: 'group/fixture', name: 'Group' }], ...patch }));
   write();
-  const bridge = createBridge({ file, port: 0, ...options });
+  const bridge = createBridge({ file, port: 0, traeSessionSource: false, ...options });
   const address = await bridge.listen();
   const base = `http://127.0.0.1:${address.port}`;
   t.after(async () => {
@@ -38,6 +40,50 @@ async function fixture(t, respond, options = {}) {
     body: JSON.stringify({ model: 'fixture/first', messages: [{ role: 'user', content: 'fixture' }], ...body }),
   });
   return { root, file, upstream, seen, base, write, send };
+}
+
+async function unusedPort() {
+  const server = http.createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = server.address().port;
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+async function hostFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-bridge-host-test-'));
+  const file = path.join(root, 'connection.json');
+  const seen = [];
+  const upstream = http.createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    seen.push({ headers: req.headers, body: JSON.parse(raw), url: req.url });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: 'fixture-ok' } }] }));
+  });
+  upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
+  fs.writeFileSync(file, JSON.stringify({ version: 2, baseURL: `http://127.0.0.1:${upstream.address().port}/v1`, gatewayKey: 'fixture-private',
+    models: [{ id: 'fixture/first', name: 'First' }] }));
+  const hosts = [];
+  t.after(async () => {
+    for (const host of hosts) await host.stop();
+    upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve));
+    assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return { root, file, upstream, seen, track: host => { hosts.push(host); return host; } };
+}
+
+function trackedBridges() {
+  const bridges = [], closes = new Map();
+  const factory = options => {
+    const bridge = createBridge(options);
+    const close = bridge.close;
+    bridge.close = () => { closes.set(bridge, (closes.get(bridge) || 0) + 1); return close(); };
+    bridges.push(bridge);
+    return bridge;
+  };
+  return { bridges, closes, createBridge: factory };
 }
 
 test('Agent is connect-only so model selection belongs to Trae', () => {
@@ -54,16 +100,60 @@ test('Agent and installed plugin use the same embedded official Trae icon', () =
   assert.equal(pkg.magpie.icon, agent.icon);
 });
 
+test('an unlisted Trae build keeps local forwarding and usage but skips catalog access', async context => {
+  const local = await fixture(context, (_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ choices: [], usage: { prompt_tokens: 5, completion_tokens: 2 } }));
+  }, { nativeSync: false, catalogMonitor: true });
+  fs.writeFileSync(path.join(local.root, 'product.json'), JSON.stringify({ applicationName: 'trae-cn', appVersion: '3.4.99' }));
+  const detectClient = monitorInstallation({ platform: 'win32', app: local.root });
+  let catalogCalls = 0;
+  const monitor = startModelSync({
+    paths: { control: local.file, status: path.join(local.root, 'sync-status.json') },
+    detectClient, bridgeListening: () => true, syncExistingModels: true,
+    apiFactory: () => { catalogCalls++; throw new Error('unexpected_catalog_access'); },
+  });
+  try {
+    await monitor.ready;
+    const reply = await local.send();
+    assert.equal(reply.status, 200);
+    await reply.text();
+    const health = await (await fetch(local.base + '/health')).json();
+    assert.equal(health.sync.version, '3.4.99');
+    assert.equal(health.sync.code, 'trae_version_unsupported');
+    assert.equal(health.sync.state, 'manual');
+    assert.equal(health.usage.withUsage, 1);
+    assert.equal(health.received, 1);
+    assert.equal(catalogCalls, 0);
+  } finally { await monitor.stop(); }
+});
+
+test('health identifies a single-model sync without exposing the selected ID', async context => {
+  const local = await fixture(context, null, { nativeSync: false, catalogMonitor: true });
+  fs.writeFileSync(path.join(local.root, 'sync-status.json'), JSON.stringify({ state: 'managed',
+    scope: 'single', updated: 1, syncManagedModelId: 'fixture/private' }));
+  const health = await (await fetch(local.base + '/health')).json();
+  assert.equal(health.sync.scope, 'single');
+  assert.equal(health.sync.updated, 1);
+  assert.equal(health.sync.syncManagedModelId, undefined);
+});
+
 test('health exposes the current manual sync reason instead of stale state', async t => {
   const f = await fixture(t, null, { nativeSync: false, catalogMonitor: true });
   fs.writeFileSync(path.join(f.root, 'sync-status.json'), JSON.stringify({ state: 'manual',
-    code: 'trae_version_unsupported', models: 3, version: '3.4.36',
+    code: 'trae_version_unsupported', models: 3, version: '3.4.38', catalogChanged: true,
     desiredRevision: 'a'.repeat(64), updatedAt: new Date().toISOString() }));
   const health = await (await fetch(`${f.base}/health`)).json();
   assert.equal(health.sync.state, 'manual');
   assert.equal(health.sync.code, 'trae_version_unsupported');
   assert.equal(health.sync.models, 3);
+  assert.equal(health.sync.version, '3.4.38');
+  assert.equal(health.sync.catalogChanged, true);
   assert.equal(health.sync.desiredRevision, 'a'.repeat(64));
+  const response = await f.send({ model: 'fixture/second' });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(f.seen.at(-1).body.model, 'fixture/second');
 });
 
 test('preserves the model chosen in Trae, messages, images, tools and reasoning', async t => {
@@ -320,6 +410,34 @@ test('browser origins, wrong local token and rebound hosts cannot invoke models'
   assert.equal(f.seen.length, 0);
 });
 
+test('Trae model discovery reflects live catalog changes without recording chat usage', async context => {
+  const local = await fixture(context);
+  const headers = { authorization: 'Bearer ' + LOCAL_TOKEN };
+  const list = async route => {
+    const response = await fetch(local.base + route, { headers });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const { data } = await response.json();
+    return data.map(model => [model.id, model.display_name]);
+  };
+  local.write({ models: [] });
+  assert.deepEqual(await list('/v1/models'), []);
+  local.write({ models: [{ id: 'group/demo', name: 'Demo' }, { id: 'vendor/new', name: ' ' }] });
+  assert.deepEqual(await list('/models'), [['group/demo', 'Demo'], ['vendor/new', 'vendor/new']]);
+  local.write({ models: [{ id: 'group/demo', name: '新名称' }] });
+  assert.deepEqual(await list('/v1/models'), [['group/demo', '新名称']]);
+  assert.equal((await fetch(local.base + '/models')).status, 401);
+  assert.equal((await fetch(local.base + '/models', { method: 'POST', headers })).status, 405);
+  const health = await (await fetch(local.base + '/health')).json();
+  assert.equal(health.catalogReads, 3);
+  assert.ok(Number.isFinite(Date.parse(health.lastCatalogAt)));
+  assert.equal(health.chatReceived, 0);
+  assert.equal(health.usage.requests, 0);
+  assert.equal(local.seen.length, 0);
+  await (await local.send({ model: 'group/demo' })).text();
+  assert.equal((await (await fetch(local.base + '/health')).json()).chatReceived, 1);
+});
+
 test('health and complete catalog expose model metadata without gateway credentials', async t => {
   const f = await fixture(t);
   await (await f.send()).text();
@@ -390,4 +508,123 @@ test('a resident host retries when a short-lived CLI host holds the port', async
     try { status = await (await fetch(`http://127.0.0.1:${port}/health`)).json(); break; } catch { await delay(20); }
   }
   assert.equal(status?.name, 'magpie-trae');
+});
+
+test('a listening host recovers after an unexpected close without duplicate instances', async t => {
+  const f = await hostFixture(t);
+  const port = await unusedPort();
+  const tracked = trackedBridges();
+  const host = f.track(startHost({ file: f.file, port, retryMs: 20, nativeSync: false, traeSessionSource: false, createBridge: tracked.createBridge }));
+  await host.ready;
+  assert.equal(host.listening(), true);
+  assert.equal(tracked.bridges.length, 1);
+  const first = tracked.bridges[0];
+  assert.equal(first.server.listening, true);
+  await new Promise(resolve => first.server.close(resolve));
+  assert.equal(host.listening(), false);
+  for (let i = 0; i < 50 && !host.listening(); i++) await delay(10);
+  assert.equal(host.listening(), true);
+  await delay(80);
+  assert.equal(tracked.bridges.length, 2);
+  assert.equal(tracked.closes.get(first), 1);
+  assert.equal(first.server.listening, false);
+  const second = tracked.bridges[1];
+  assert.notEqual(second, first);
+  assert.equal(second.server.listening, true);
+  const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST', headers: { authorization: `Bearer ${LOCAL_TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'fixture/first', messages: [{ role: 'user', content: 'fixture' }] }),
+  });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(f.seen.at(-1).body.model, 'fixture/first');
+});
+
+test('listening stays false through contention and stop prevents revival', async t => {
+  const f = await hostFixture(t);
+  const blocker = http.createServer();
+  blocker.listen(0, '127.0.0.1'); await once(blocker, 'listening');
+  const port = blocker.address().port;
+  const tracked = trackedBridges();
+  const host = f.track(startHost({ file: f.file, port, retryMs: 40, nativeSync: false, traeSessionSource: false, createBridge: tracked.createBridge }));
+  await host.ready;
+  assert.equal(host.listening(), false);
+  assert.equal(tracked.closes.get(tracked.bridges[0]), 1);
+  await new Promise(resolve => blocker.close(resolve));
+  for (let i = 0; i < 100 && !host.listening(); i++) await delay(10);
+  assert.equal(host.listening(), true);
+  assert.ok(tracked.bridges.length >= 2);
+  assert.equal(tracked.bridges.filter(instance => instance.server.listening).length, 1);
+  for (const instance of tracked.bridges.slice(0, -1)) assert.equal(tracked.closes.get(instance), 1);
+  const live = tracked.bridges.at(-1);
+  assert.equal(live.server.listening, true);
+  const count = tracked.bridges.length;
+  await Promise.all([host.stop(), host.stop()]);
+  await host.stop();
+  assert.equal(host.listening(), false);
+  assert.equal(live.server.listening, false);
+  assert.equal(tracked.closes.get(live), 1);
+  await delay(120);
+  assert.equal(host.listening(), false);
+  assert.equal(tracked.bridges.length, count);
+});
+
+test('stop concurrent with startup is idempotent and does not revive', async t => {
+  const f = await hostFixture(t);
+  const port = await unusedPort();
+  const tracked = trackedBridges();
+  const host = f.track(startHost({ file: f.file, port, retryMs: 10, nativeSync: false, traeSessionSource: false, createBridge: tracked.createBridge }));
+  const ready = host.ready;
+  const stopping = Promise.all([host.stop(), host.stop()]);
+  assert.equal(host.listening(), false);
+  await Promise.all([ready, stopping]);
+  await host.stop();
+  assert.equal(host.listening(), false);
+  assert.equal(tracked.bridges.length, 1);
+  assert.equal(tracked.bridges[0].server.listening, false);
+  assert.equal(tracked.closes.get(tracked.bridges[0]), 1);
+  await delay(60);
+  assert.equal(host.listening(), false);
+  assert.equal(tracked.bridges.length, 1);
+  const probe = http.createServer();
+  probe.listen(port, '127.0.0.1'); await once(probe, 'listening');
+  await new Promise(resolve => probe.close(resolve));
+});
+
+test('stop during an unexpected-close retry delay prevents revival', async t => {
+  const f = await hostFixture(t);
+  const port = await unusedPort();
+  const tracked = trackedBridges();
+  const host = f.track(startHost({ file: f.file, port, retryMs: 50, nativeSync: false, traeSessionSource: false, createBridge: tracked.createBridge }));
+  await host.ready;
+  const first = tracked.bridges[0];
+  await new Promise(resolve => first.server.close(resolve));
+  assert.equal(host.listening(), false);
+  await Promise.all([host.stop(), host.stop()]);
+  assert.equal(host.listening(), false);
+  assert.equal(tracked.closes.get(first), 1);
+  await delay(100);
+  assert.equal(host.listening(), false);
+  assert.equal(tracked.bridges.length, 1);
+  assert.equal(first.server.listening, false);
+});
+
+test('stop while the port is blocked cancels pending retries', async t => {
+  const f = await hostFixture(t);
+  const blocker = http.createServer();
+  blocker.listen(0, '127.0.0.1'); await once(blocker, 'listening');
+  const port = blocker.address().port;
+  const tracked = trackedBridges();
+  const host = f.track(startHost({ file: f.file, port, retryMs: 30, nativeSync: false, traeSessionSource: false, createBridge: tracked.createBridge }));
+  await host.ready;
+  assert.equal(host.listening(), false);
+  const count = tracked.bridges.length;
+  await Promise.all([host.stop(), host.stop()]);
+  await new Promise(resolve => blocker.close(resolve));
+  await delay(90);
+  assert.equal(host.listening(), false);
+  assert.equal(tracked.bridges.length, count);
+  const probe = http.createServer();
+  probe.listen(port, '127.0.0.1'); await once(probe, 'listening');
+  await new Promise(resolve => probe.close(resolve));
 });
