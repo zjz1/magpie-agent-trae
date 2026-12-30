@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.6
+
+- Exclude CI workflows, tests and development scripts from Git archives. Full clones retain the development files.
+- Compare Git and npm file lists in CI and clarify how local installs differ from GitHub marketplace installs.
+- No changes to runtime code, model synchronization, session attribution or usage history.
+
 ## 0.5.5
 
 - Add experimental updates for existing plugin-created models on Windows Trae CN 3.4.38 (2.3.119685), 3.4.42 (2.3.122315), 3.4.44 (2.3.124243) and 3.4.45 (2.3.125734). These builds require a matching module checksum and manual first-time setup. Local forwarding and token usage do not depend on the catalog build list.

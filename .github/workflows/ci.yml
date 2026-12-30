@@ -17,6 +17,13 @@ jobs:
           node-version: 24
       - run: npm test
       - run: npm pack --dry-run
+      - name: Compare Git and npm distribution files
+        if: runner.os == 'Linux'
+        run: |
+          set -eo pipefail
+          git archive --format=tar HEAD | tar -tf - | grep -v '/$' | sort > "$RUNNER_TEMP/git-files"
+          npm pack --dry-run --ignore-scripts --json | jq -r '.[0].files[].path' | sort > "$RUNNER_TEMP/npm-files"
+          diff -u "$RUNNER_TEMP/npm-files" "$RUNNER_TEMP/git-files"
 
   acceptance:
     strategy:

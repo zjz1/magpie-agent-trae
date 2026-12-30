@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-Use Magpie models and routing groups in local Trae CN tasks and track their usage. Version 0.5.5 can update existing managed models on selected Windows builds of 3.4.38, 3.4.42, 3.4.44 and 3.4.45. Management is manual by default; add new entries in Trae.
+Use Magpie models and routing groups in local Trae CN tasks and track their usage. Version 0.5.6 can update existing managed models on selected Windows builds of 3.4.38, 3.4.42, 3.4.44 and 3.4.45. Management is manual by default; add new entries in Trae.
 
 This project is a modified version of [`lmy414/magpie-agent-trae`](https://github.com/lmy414/magpie-agent-trae), based on upstream v0.4.1 (commit `52c9f5b`). Usage accounting, session attribution, diagnostics, compatibility work and documentation are maintained in this project. See [`NOTICE.md`](NOTICE.md) for the original authors, contributors and third-party notices.
 
@@ -46,7 +46,11 @@ Install and sign in to Trae CN, then configure a working model in Magpie. Instal
 magpie plugin add "github:zjz1/magpie-agent-trae"
 ```
 
-You can also download the current `magpie-agent-trae-<version>.tgz` from the release page, verify its SHA-256 checksum, and extract it. Run `magpie plugin add .` from the extracted `package` directory. [Releases](https://github.com/zjz1/magpie-agent-trae/releases)
+Starting with 0.5.6, Git archives and npm packages ship the same files. A full clone still includes development files. Local paths and GitHub are separate installation sources. For marketplace recognition, use the GitHub spec above and avoid registering both copies.
+
+If Magpie lists `.github/workflows/ci.yml`, `scripts/magpie-acceptance.mjs` or `test/` during the plugin check, the directory includes development files. CI downloads and verifies a Magpie test binary. The acceptance and bridge tests contact local fixtures. The plugin does not need these files at runtime.
+
+For a runtime-only install, download `magpie-agent-trae-<version>.tgz` and `SHA256SUMS.txt` from [Releases](https://github.com/zjz1/magpie-agent-trae/releases), verify the SHA-256 checksum and extract into a dedicated permanent location. Run `magpie plugin add .` from the extracted `package` directory. Keep that directory in place and update local installs manually. Review any findings in other files separately.
 
 The GitHub command above has no `#tag`, so it follows the repository's default branch. A fixed tag such as `#vX.Y.Z` is useful for exact reproducibility, but it stays on that tag and will not discover newer commits. GitHub plugins do not update silently by default; to let Magpie update this one automatically, run:
 
